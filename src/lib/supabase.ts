@@ -30,22 +30,129 @@ const resolvedSupabaseAnonKey =
   envSupabaseAnonKey ||
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIn0.mi-ptu-local-anon';
 
+const memoryStorage = new Map<string, string>();
+
+const safeStorage = {
+  getItem(key: string): string | null {
+    try {
+      return window.localStorage.getItem(key);
+    } catch {
+      return memoryStorage.get(key) ?? null;
+    }
+  },
+  setItem(key: string, value: string): void {
+    try {
+      window.localStorage.setItem(key, value);
+    } catch {
+      memoryStorage.set(key, value);
+    }
+  },
+  removeItem(key: string): void {
+    try {
+      window.localStorage.removeItem(key);
+    } catch {
+      memoryStorage.delete(key);
+    }
+  },
+};
+
+const lockQueues = new Map<string, Promise<unknown>>();
+
+async function inProcessLock<R>(
+  name: string,
+  _acquireTimeout: number,
+  fn: () => Promise<R>,
+): Promise<R> {
+  const prev = lockQueues.get(name) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(() => fn());
+  lockQueues.set(
+    name,
+    next.finally(() => {
+      if (lockQueues.get(name) === next) {
+        lockQueues.delete(name);
+      }
+    }),
+  );
+  return next;
+}
+
 export const supabase = createClient(resolvedSupabaseUrl, resolvedSupabaseAnonKey, {
   auth: {
     persistSession: true,
     autoRefreshToken: true,
     detectSessionInUrl: true,
+    flowType: 'pkce',
+    storage: typeof window !== 'undefined' ? safeStorage : undefined,
+    lock: inProcessLock,
   },
 });
 
 export type { SupabaseAuthUser };
+
+export class AuthFriendlyError extends Error {
+  code?: string;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = 'AuthFriendlyError';
+    this.code = code;
+  }
+}
+
+export function translateSupabaseAuthError(rawMessage: string): AuthFriendlyError {
+  const lower = rawMessage.toLowerCase();
+
+  if (lower.includes('email not confirmed')) {
+    return new AuthFriendlyError(
+      'Tu correo aún no ha sido confirmado. Revisa tu bandeja de entrada (o spam) y pulsa el enlace de confirmación, o desactiva «Confirm email» en Supabase (Authentication → Providers → Email).',
+      'email_not_confirmed',
+    );
+  }
+  if (lower.includes('invalid login credentials')) {
+    return new AuthFriendlyError(
+      'Correo o contraseña incorrectos. Si aún no tienes cuenta en este proyecto de Supabase, entra primero en «Crear cuenta».',
+      'invalid_credentials',
+    );
+  }
+  if (lower.includes('user already registered')) {
+    return new AuthFriendlyError(
+      'Este correo ya está registrado. Cambia a la pestaña «Iniciar sesión» para entrar.',
+      'user_already_exists',
+    );
+  }
+  if (lower.includes('rate limit') || lower.includes('over_email_send_rate_limit')) {
+    return new AuthFriendlyError(
+      'Supabase ha limitado temporalmente el envío de correos. Espera unos minutos o desactiva «Confirm email» en Authentication → Providers → Email.',
+      'rate_limit',
+    );
+  }
+  if (lower.includes('signups not allowed')) {
+    return new AuthFriendlyError(
+      'El registro de nuevos usuarios está desactivado en tu proyecto de Supabase.',
+      'signups_disabled',
+    );
+  }
+  if (lower.includes('password should be at least')) {
+    return new AuthFriendlyError(
+      'La contraseña debe tener al menos 6 caracteres.',
+      'weak_password',
+    );
+  }
+  if (lower.includes('failed to fetch') || lower.includes('networkerror')) {
+    return new AuthFriendlyError(
+      'No se pudo conectar con Supabase. Comprueba tu conexión o la variable VITE_SUPABASE_URL.',
+      'network_error',
+    );
+  }
+
+  return new AuthFriendlyError(rawMessage || 'No se pudo completar la autenticación.');
+}
 
 export async function signInWithEmail(email: string, password: string) {
   const { data, error } = await supabase.auth.signInWithPassword({
     email: email.trim(),
     password,
   });
-  if (error) throw new Error(error.message);
+  if (error) throw translateSupabaseAuthError(error.message);
   return data;
 }
 
@@ -54,45 +161,36 @@ export async function signUpWithEmail(email: string, password: string, displayNa
     email: email.trim(),
     password,
     options: {
+      emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
       data: {
         full_name: displayName.trim(),
         name: displayName.trim(),
       },
     },
   });
-  if (error) throw new Error(error.message);
+  if (error) throw translateSupabaseAuthError(error.message);
+
+  // Supabase returns a user with empty identities array when the email already exists
+  // and email confirmation is enabled (anti-enumeration behavior).
+  if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+    throw new AuthFriendlyError(
+      'Este correo ya está registrado. Cambia a «Iniciar sesión» para acceder.',
+      'user_already_exists',
+    );
+  }
+
   return data;
 }
 
-export async function signInWithGoogle() {
-  if (!isExternalSupabase) {
-    // In local preview mode without external VITE_SUPABASE_URL, perform 1-click local session sign-in
-    const res = await fetch('/supabase/auth/v1/quick-google', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-    });
-    if (!res.ok) {
-      throw new Error('No se pudo iniciar sesión rápida.');
-    }
-    const sessionData = (await res.json()) as {
-      access_token: string;
-      refresh_token: string;
-    };
-    const { error } = await supabase.auth.setSession({
-      access_token: sessionData.access_token,
-      refresh_token: sessionData.refresh_token,
-    });
-    if (error) throw new Error(error.message);
-    return;
-  }
-
-  const { error } = await supabase.auth.signInWithOAuth({
-    provider: 'google',
+export async function resendConfirmationEmail(email: string) {
+  const { error } = await supabase.auth.resend({
+    type: 'signup',
+    email: email.trim(),
     options: {
-      redirectTo: window.location.origin,
+      emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
     },
   });
-  if (error) throw new Error(error.message);
+  if (error) throw translateSupabaseAuthError(error.message);
 }
 
 export async function logOut() {

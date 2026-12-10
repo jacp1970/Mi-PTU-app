@@ -234,7 +234,7 @@ function buildSupabaseSessionPayload(user: {
     email_confirmed_at: nowIso,
     created_at: nowIso,
     updated_at: nowIso,
-    app_metadata: { provider: 'email', providers: ['email', 'google'] },
+    app_metadata: { provider: 'email', providers: ['email'] },
     user_metadata: { full_name: displayName, name: displayName },
   };
   return {
@@ -305,20 +305,6 @@ app.post('/supabase/auth/v1/token', async (req: Request, res: Response) => {
   } catch (err) {
     res.status(400).json({
       message: err instanceof Error ? err.message : 'Credenciales no válidas.',
-    });
-  }
-});
-
-app.post('/supabase/auth/v1/quick-google', async (_req: Request, res: Response) => {
-  try {
-    const email = 'familia@miptu.es';
-    const name = 'Cuenta Familiar';
-    const uid = deterministicUserIdFromEmail(email);
-    await upsertUser(uid, email, name, null);
-    res.json(buildSupabaseSessionPayload({ id: uid, email, name }));
-  } catch (err) {
-    res.status(500).json({
-      message: err instanceof Error ? err.message : 'Error al iniciar sesión.',
     });
   }
 });
