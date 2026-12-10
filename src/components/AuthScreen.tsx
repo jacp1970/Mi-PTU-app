@@ -1,8 +1,6 @@
 import React, { useState } from 'react';
-import { Loader2, Mail, ShieldCheck, Users } from 'lucide-react';
+import { Loader2, Mail, Users } from 'lucide-react';
 import { signInWithEmail, signInWithGoogle, signUpWithEmail } from '../lib/supabase';
-import { Icon3D } from './Icon3D';
-import { PWAInstallButton } from './PWAInstallButton';
 
 interface AuthScreenProps {
   pendingInviteGroupName: string | null;
@@ -61,7 +59,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   return (
     <div className="min-h-[100dvh] w-full bg-[#E2E8F0] flex justify-center">
-      <div className="w-full max-w-[430px] min-h-[100dvh] bg-[#F8FAFC] flex flex-col justify-between px-5 py-6 border-x border-[#E2E8F0]">
+      <div className="w-full max-w-[430px] min-h-[100dvh] bg-[#F8FAFC] flex flex-col justify-center px-5 py-6 border-x border-[#E2E8F0]">
         <div className="space-y-4 my-auto">
           {/* Prominent App Logo Hero on Home Screen (Transparent Background) */}
           <div className="flex flex-col items-center text-center space-y-2">
@@ -186,6 +184,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </button>
             </form>
 
+            {infoMessage && (
+              <p className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs font-medium text-[#16A34A]">
+                {infoMessage}
+              </p>
+            )}
+
+            {error && (
+              <p className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-medium text-[#DC2626]">
+                {error}
+              </p>
+            )}
+
             <div className="relative flex items-center justify-center py-1">
               <div className="border-t border-[#E2E8F0] w-full" />
               <span className="bg-white px-3 text-[11px] font-semibold text-[#64748B]">o</span>
@@ -222,45 +232,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </svg>
               <span>Continuar con Google</span>
             </button>
-
-            {infoMessage && (
-              <p className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs font-medium text-[#16A34A]">
-                {infoMessage}
-              </p>
-            )}
-
-            {error && (
-              <p className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-medium text-[#DC2626]">
-                {error}
-              </p>
-            )}
-
-            <div className="grid grid-cols-4 gap-2 pt-1 text-center">
-              <div className="flex flex-col items-center gap-1">
-                <Icon3D name="botiquin" size={44} />
-                <span className="text-[10px] font-bold text-[#64748B]">Botiquín</span>
-              </div>
-              <div className="flex flex-col items-center gap-1">
-                <Icon3D name="farmacia" size={44} />
-                <span className="text-[10px] font-bold text-[#64748B]">Farmacia</span>
-              </div>
-              <div className="flex flex-col items-center gap-1">
-                <Icon3D name="paciente" size={44} />
-                <span className="text-[10px] font-bold text-[#64748B]">Pacientes</span>
-              </div>
-              <div className="flex flex-col items-center gap-1">
-                <Icon3D name="familia" size={44} />
-                <span className="text-[10px] font-bold text-[#64748B]">Familias</span>
-              </div>
-            </div>
-
-            <PWAInstallButton />
           </div>
-        </div>
-
-        <div className="pt-4 flex items-center justify-center gap-2 text-xs text-[#64748B]">
-          <ShieldCheck className="w-4 h-4 text-[#0D9488] shrink-0" />
-          <span>Conectado con Supabase · Datos aislados por familia</span>
         </div>
       </div>
     </div>
