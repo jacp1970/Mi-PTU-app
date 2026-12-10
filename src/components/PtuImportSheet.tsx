@@ -71,6 +71,11 @@ export const PtuImportSheet: React.FC<PtuImportSheetProps> = ({
       };
 
       if (!res.ok) {
+        if (res.status === 413) {
+          throw new Error(
+            'El archivo supera el tamaño máximo permitido (4 MB). Sube un PDF más ligero o haz una foto de la hoja.',
+          );
+        }
         throw new Error(data.error || 'No se pudo leer el documento PTU.');
       }
 

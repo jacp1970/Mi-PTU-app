@@ -82,7 +82,10 @@ export const PatientFormModal: React.FC<PatientFormModalProps> = ({
 
         data = (await res.json().catch(() => ({}))) as ExtractedHealthCardResponse;
         if (!res.ok) {
-          serverError = data.error || 'No se pudieron extraer todos los datos de la tarjeta.';
+          serverError =
+            res.status === 413
+              ? 'El archivo supera el tamaño máximo permitido (4 MB). Prueba con una foto o un PDF más ligero.'
+              : data.error || 'No se pudieron extraer todos los datos de la tarjeta.';
         }
       } catch (err) {
         serverError =

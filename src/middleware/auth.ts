@@ -16,7 +16,7 @@ export interface AuthRequest extends Request {
 const LOCAL_AUTH_SECRET =
   process.env.SUPABASE_JWT_SECRET ||
   process.env.SQL_PASSWORD ||
-  'mi-ptu-local-supabase-jwt-secret-key';
+  crypto.randomBytes(32).toString('hex');
 
 function base64UrlEncode(input: Buffer | string): string {
   const buf = typeof input === 'string' ? Buffer.from(input, 'utf8') : input;
@@ -59,26 +59,31 @@ export function signLocalSupabaseJwt(user: {
 }
 
 export async function verifySessionToken(token: string): Promise<VerifiedSessionUser> {
-  const supabaseUrl = (process.env.VITE_SUPABASE_URL || '').trim();
-  const supabaseAnonKey = (process.env.VITE_SUPABASE_ANON_KEY || '').trim();
+  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  const supabaseAnonKey = (
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
 
   if (supabaseUrl && supabaseAnonKey) {
     const serverSupabase = createClient(supabaseUrl, supabaseAnonKey, {
       auth: { persistSession: false, autoRefreshToken: false },
     });
     const { data, error } = await serverSupabase.auth.getUser(token);
-    if (!error && data.user) {
-      const meta = data.user.user_metadata || {};
-      return {
-        uid: data.user.id,
-        email: data.user.email || '',
-        name: (meta.full_name as string | undefined) || (meta.name as string | undefined) || null,
-        picture: (meta.avatar_url as string | undefined) || null,
-      };
+    if (error || !data.user) {
+      throw new Error('Sesión de Supabase inválida o caducada.');
     }
+    const meta = data.user.user_metadata || {};
+    return {
+      uid: data.user.id,
+      email: data.user.email || '',
+      name: (meta.full_name as string | undefined) || (meta.name as string | undefined) || null,
+      picture: (meta.avatar_url as string | undefined) || null,
+    };
   }
 
-  // Verify local signed JWT or decode standard Supabase JWT
+  // Fallback only when Supabase env vars are not configured on the server: strictly verify local HMAC JWT
   const parts = token.split('.');
   if (parts.length !== 3) {
     throw new Error('Formato de token no válido.');
@@ -91,6 +96,15 @@ export async function verifySessionToken(token: string): Promise<VerifiedSession
       .digest(),
   );
 
+  const providedSigBuf = Buffer.from(parts[2], 'utf8');
+  const expectedSigBuf = Buffer.from(expectedSig, 'utf8');
+  if (
+    providedSigBuf.length !== expectedSigBuf.length ||
+    !crypto.timingSafeEqual(providedSigBuf, expectedSigBuf)
+  ) {
+    throw new Error('Firma de token no válida.');
+  }
+
   const payloadRaw = base64UrlDecode(parts[1]).toString('utf8');
   const payload = JSON.parse(payloadRaw) as {
     sub?: string;
@@ -101,11 +115,6 @@ export async function verifySessionToken(token: string): Promise<VerifiedSession
 
   if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) {
     throw new Error('Token caducado.');
-  }
-
-  // Accept either locally signed HMAC JWT or external Supabase JWT when env vars are client-only
-  if (parts[2] !== expectedSig && !payload.sub) {
-    throw new Error('Firma de token no válida.');
   }
 
   if (!payload.sub) {
