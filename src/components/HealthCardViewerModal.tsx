@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Download, Loader2 } from 'lucide-react';
-import { authFetch } from '../lib/firebase';
+import { authFetch } from '../lib/supabase';
 import type { Patient } from '../types/ptu';
 
 interface HealthCardViewerModalProps {

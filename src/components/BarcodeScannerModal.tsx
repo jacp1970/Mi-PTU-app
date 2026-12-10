@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { ArrowLeft, Camera, Keyboard, Loader2, Search } from 'lucide-react';
 import { parseMedicationBarcode, type ParsedMedicationCode } from '../lib/barcodeParser';
-import { authFetch } from '../lib/firebase';
+import { authFetch } from '../lib/supabase';
 import type { CimaMedication } from '../types/ptu';
 
 export interface ScanResultPayload {

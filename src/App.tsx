@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   ArrowLeft,
   ChevronDown,
@@ -11,7 +10,7 @@ import {
   QrCode,
   UserRound,
 } from 'lucide-react';
-import { auth, authFetch, logOut } from './lib/firebase';
+import { authFetch, logOut, supabase, type SupabaseAuthUser } from './lib/supabase';
 import { computeLiveMedicationState } from './lib/stockMath';
 import { useRealtimeGroup } from './hooks/useRealtimeGroup';
 import type {
@@ -45,7 +44,7 @@ const NAV_ITEMS: Array<{ id: AppTab; label: string; icon: Icon3DType }> = [
 ];
 
 export default function App() {
-  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [supabaseUser, setSupabaseUser] = useState<SupabaseAuthUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
 
   // Invite URL detection (?invite=CODE)
@@ -127,10 +126,22 @@ export default function App() {
       .catch(() => {});
   }, [pendingInviteCode]);
 
-  // Listen to Firebase Auth state
+  // Listen to Supabase Auth state
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setFirebaseUser(user);
+    let mounted = true;
+
+    supabase.auth.getSession().then(({ data }) => {
+      if (!mounted) return;
+      setSupabaseUser(data.session?.user ?? null);
+      setAuthReady(true);
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!mounted) return;
+      const user = session?.user ?? null;
+      setSupabaseUser(user);
       setAuthReady(true);
       if (!user) {
         setDbUser(null);
@@ -138,7 +149,11 @@ export default function App() {
         setGroupState(null);
       }
     });
-    return () => unsub();
+
+    return () => {
+      mounted = false;
+      subscription.unsubscribe();
+    };
   }, []);
 
   const loadGroupDetail = useCallback(async (groupId: string) => {
@@ -201,7 +216,7 @@ export default function App() {
 
   // Initial load on sign-in + invite banner
   useEffect(() => {
-    if (!authReady || !firebaseUser) return;
+    if (!authReady || !supabaseUser) return;
     void loadMeAndGroups();
     if (pendingInviteCode) {
       setInviteBanner({
@@ -209,7 +224,7 @@ export default function App() {
         name: pendingInviteGroupName || pendingInviteCode,
       });
     }
-  }, [authReady, firebaseUser]);
+  }, [authReady, supabaseUser]);
 
   // Keep invite banner name updated once preview resolves
   useEffect(() => {
@@ -218,7 +233,7 @@ export default function App() {
     }
   }, [inviteBanner, pendingInviteGroupName]);
 
-  // Real-time WebSocket sync for active family_group_id
+  // Real-time sync for active family_group_id
   const handleRealtimeSync = useCallback(() => {
     if (activeGroupId) {
       void loadGroupDetail(activeGroupId);
@@ -227,7 +242,7 @@ export default function App() {
 
   useRealtimeGroup({
     familyGroupId: activeGroupId,
-    enabled: !!firebaseUser && !!activeGroupId,
+    enabled: !!supabaseUser && !!activeGroupId,
     onSync: handleRealtimeSync,
   });
 
@@ -374,7 +389,7 @@ export default function App() {
   }
 
   // Unauthenticated
-  if (!firebaseUser) {
+  if (!supabaseUser) {
     return (
       <>
         <AuthScreen

@@ -14,7 +14,7 @@ import {
   UserCheck,
   Users,
 } from 'lucide-react';
-import { authFetch } from '../lib/firebase';
+import { authFetch } from '../lib/supabase';
 import type { FamilyGroupSummary, GroupFullState, UserProfile } from '../types/ptu';
 import { Icon3D } from './Icon3D';
 

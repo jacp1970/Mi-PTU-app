@@ -8,7 +8,7 @@ import {
   Trash2,
   UserPlus,
 } from 'lucide-react';
-import { authFetch } from '../lib/firebase';
+import { authFetch } from '../lib/supabase';
 import { computeLiveMedicationState } from '../lib/stockMath';
 import type { Medication, Patient } from '../types/ptu';
 import { BarcodeDisplay } from './BarcodeDisplay';

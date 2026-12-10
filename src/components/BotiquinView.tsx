@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Loader2, Minus, Plus, Search, Trash2, UserPlus } from 'lucide-react';
-import { authFetch } from '../lib/firebase';
+import { authFetch } from '../lib/supabase';
 import { parseTimeToMinutes } from '../lib/stockMath';
 import { computeLiveMedicationState } from '../lib/stockMath';
 import type { Medication, Patient, ScheduleTime } from '../types/ptu';

@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { getIdToken } from '../lib/firebase';
+import { getIdToken, isExternalSupabase, supabase } from '../lib/supabase';
 
 interface UseRealtimeGroupOptions {
   familyGroupId: string | null;
@@ -8,8 +8,8 @@ interface UseRealtimeGroupOptions {
 }
 
 /**
- * Maintains an authenticated WebSocket subscription to the active family group
- * so any mutation on another family member's device updates the UI instantly.
+ * Maintains real-time subscription to the active family group (via Supabase
+ * Realtime postgres_changes when connected to external Supabase, or /ws in local mode).
  */
 export function useRealtimeGroup({
   familyGroupId,
@@ -21,6 +21,35 @@ export function useRealtimeGroup({
 
   useEffect(() => {
     if (!enabled || !familyGroupId) return;
+
+    if (isExternalSupabase) {
+      const channel = supabase
+        .channel(`family-group-${familyGroupId}`)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'patients' }, () => {
+          onSyncRef.current();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'medications' }, () => {
+          onSyncRef.current();
+        })
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'medication_boxes' },
+          () => {
+            onSyncRef.current();
+          },
+        )
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'family_groups' }, () => {
+          onSyncRef.current();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'family_members' }, () => {
+          onSyncRef.current();
+        })
+        .subscribe();
+
+      return () => {
+        void supabase.removeChannel(channel);
+      };
+    }
 
     let cancelled = false;
     let ws: WebSocket | null = null;
@@ -81,7 +110,7 @@ export function useRealtimeGroup({
       }
     };
 
-    connect();
+    void connect();
 
     return () => {
       cancelled = true;

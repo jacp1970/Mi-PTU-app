@@ -9,7 +9,7 @@ import {
   Plus,
   Trash2,
 } from 'lucide-react';
-import { authFetch } from '../lib/firebase';
+import { authFetch } from '../lib/supabase';
 import { compressFileIfImage } from '../lib/imageCompress';
 import type { ExtractedPtuMedication, Patient } from '../types/ptu';
 

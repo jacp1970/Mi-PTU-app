@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { ArrowLeft, Calendar, Loader2, PackagePlus, QrCode } from 'lucide-react';
-import { authFetch } from '../lib/firebase';
+import { authFetch } from '../lib/supabase';
 import type { Medication } from '../types/ptu';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 

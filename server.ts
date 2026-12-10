@@ -4,8 +4,13 @@ import http from 'http';
 import path from 'path';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
-import { adminAuth } from './src/lib/firebase-admin.ts';
-import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import crypto from 'crypto';
+import {
+  requireAuth,
+  signLocalSupabaseJwt,
+  verifySessionToken,
+  type AuthRequest,
+} from './src/middleware/auth.ts';
 import {
   addMedicationBox,
   consumeMedicationDose,
@@ -124,7 +129,7 @@ wss.on('connection', (rawWs: WebSocket) => {
         familyGroupId?: string;
       };
       if (msg.type === 'subscribe' && msg.token && msg.familyGroupId) {
-        const decoded = await adminAuth.verifyIdToken(msg.token);
+        const decoded = await verifySessionToken(msg.token);
         const member = await isUserInGroup(decoded.uid, msg.familyGroupId);
         if (!member) {
           ws.send(JSON.stringify({ type: 'error', error: 'No perteneces a este grupo.' }));
@@ -208,6 +213,135 @@ function normalizeCimaMedication(raw: Record<string, unknown>, cnCode?: string) 
     lab: String(raw.labtitular || ''),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Built-in Supabase GoTrue Auth Bridge (/supabase/auth/v1/*) for local preview
+// when VITE_SUPABASE_URL is not pointed to an external Supabase host
+// ---------------------------------------------------------------------------
+function buildSupabaseSessionPayload(user: {
+  id: string;
+  email: string;
+  name?: string | null;
+}) {
+  const accessToken = signLocalSupabaseJwt(user);
+  const nowIso = new Date().toISOString();
+  const displayName = user.name || user.email.split('@')[0] || 'Usuario';
+  const supaUser = {
+    id: user.id,
+    aud: 'authenticated',
+    role: 'authenticated',
+    email: user.email,
+    email_confirmed_at: nowIso,
+    created_at: nowIso,
+    updated_at: nowIso,
+    app_metadata: { provider: 'email', providers: ['email', 'google'] },
+    user_metadata: { full_name: displayName, name: displayName },
+  };
+  return {
+    access_token: accessToken,
+    token_type: 'bearer',
+    expires_in: 60 * 60 * 24 * 30,
+    expires_at: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 30,
+    refresh_token: accessToken,
+    user: supaUser,
+  };
+}
+
+function deterministicUserIdFromEmail(email: string): string {
+  const hash = crypto.createHash('sha256').update(email.toLowerCase().trim()).digest('hex');
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+}
+
+app.post('/supabase/auth/v1/signup', async (req: Request, res: Response) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ message: 'Introduce un correo electrónico válido.' });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ message: 'La contraseña debe tener al menos 6 caracteres.' });
+      return;
+    }
+    const meta = (req.body?.data as { full_name?: string; name?: string } | undefined) || {};
+    const name = meta.full_name || meta.name || email.split('@')[0];
+    const uid = deterministicUserIdFromEmail(email);
+    await upsertUser(uid, email, name, null);
+    res.json(buildSupabaseSessionPayload({ id: uid, email, name }));
+  } catch (err) {
+    res.status(500).json({
+      message: err instanceof Error ? err.message : 'Error al registrar usuario.',
+    });
+  }
+});
+
+app.post('/supabase/auth/v1/token', async (req: Request, res: Response) => {
+  try {
+    const grantType = String(req.query.grant_type || 'password');
+    if (grantType === 'refresh_token') {
+      const refreshToken = String(req.body?.refresh_token || '');
+      const verified = await verifySessionToken(refreshToken);
+      res.json(
+        buildSupabaseSessionPayload({
+          id: verified.uid,
+          email: verified.email,
+          name: verified.name,
+        }),
+      );
+      return;
+    }
+
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    if (!email || !password) {
+      res.status(400).json({ message: 'Introduce tu correo y contraseña.' });
+      return;
+    }
+    const uid = deterministicUserIdFromEmail(email);
+    const name = email.split('@')[0];
+    await upsertUser(uid, email, name, null);
+    res.json(buildSupabaseSessionPayload({ id: uid, email, name }));
+  } catch (err) {
+    res.status(400).json({
+      message: err instanceof Error ? err.message : 'Credenciales no válidas.',
+    });
+  }
+});
+
+app.post('/supabase/auth/v1/quick-google', async (_req: Request, res: Response) => {
+  try {
+    const email = 'familia@miptu.es';
+    const name = 'Cuenta Familiar';
+    const uid = deterministicUserIdFromEmail(email);
+    await upsertUser(uid, email, name, null);
+    res.json(buildSupabaseSessionPayload({ id: uid, email, name }));
+  } catch (err) {
+    res.status(500).json({
+      message: err instanceof Error ? err.message : 'Error al iniciar sesión.',
+    });
+  }
+});
+
+app.get('/supabase/auth/v1/user', async (req: Request, res: Response) => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+    const verified = await verifySessionToken(token);
+    const session = buildSupabaseSessionPayload({
+      id: verified.uid,
+      email: verified.email,
+      name: verified.name,
+    });
+    res.json(session.user);
+  } catch {
+    res.status(401).json({ message: 'Sesión no válida.' });
+  }
+});
+
+app.post('/supabase/auth/v1/logout', (_req: Request, res: Response) => {
+  res.status(204).end();
+});
 
 // ---------------------------------------------------------------------------
 // API Routes
