@@ -1,0 +1,6 @@
+{
+  "name": "Mi PTU",
+  "description": "Control colaborativo de tratamientos médicos (PTU), stock de medicamentos por cajas y caducidades, y lista inteligente de farmacia para grupos familiares.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

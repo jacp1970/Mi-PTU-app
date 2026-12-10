@@ -1,0 +1,182 @@
+import React, { useState } from 'react';
+import { ArrowLeft, Calendar, Loader2, PackagePlus, QrCode } from 'lucide-react';
+import { authFetch } from '../lib/firebase';
+import type { Medication } from '../types/ptu';
+import { BarcodeScannerModal } from './BarcodeScannerModal';
+
+interface AddBoxModalProps {
+  medication: Medication;
+  initialBatchCode?: string;
+  initialExpiryDate?: string;
+  onSaved: () => void;
+  onClose: () => void;
+}
+
+export const AddBoxModal: React.FC<AddBoxModalProps> = ({
+  medication,
+  initialBatchCode = '',
+  initialExpiryDate = '',
+  onSaved,
+  onClose,
+}) => {
+  const [batchCode, setBatchCode] = useState(initialBatchCode);
+  const [expiryDate, setExpiryDate] = useState(initialExpiryDate);
+  const [initialUnits, setInitialUnits] = useState(String(medication.unitsPerBox || 30));
+  const [showScanner, setShowScanner] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!expiryDate) {
+      setError('La fecha de caducidad es obligatoria para registrar cada caja.');
+      return;
+    }
+    const unitsNum = Number(initialUnits);
+    if (!Number.isFinite(unitsNum) || unitsNum <= 0) {
+      setError('Introduce un número válido de unidades.');
+      return;
+    }
+
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await authFetch(`/api/medications/${medication.id}/boxes`, {
+        method: 'POST',
+        body: JSON.stringify({
+          batchCode:
+            batchCode.trim() ||
+            `LOTE-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}`,
+          expiryDate,
+          initialUnits: unitsNum,
+        }),
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error || 'No se pudo añadir la caja.');
+      }
+      onSaved();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Error al guardar la caja.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <>
+      <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50">
+        <div className="w-full max-w-[430px] rounded-t-3xl bg-white border-t border-[#E2E8F0] max-h-[92dvh] flex flex-col overflow-hidden pb-safe">
+          <div className="w-10 h-1.5 bg-[#E2E8F0] rounded-full mx-auto mt-3 shrink-0" />
+
+          <div className="flex items-center justify-between px-4 py-2 border-b border-[#E2E8F0] shrink-0">
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-[48px] px-2 -ml-2 rounded-xl inline-flex items-center gap-1.5 text-sm font-semibold text-[#0284C7]"
+            >
+              <ArrowLeft className="w-5 h-5" />
+              <span>Volver</span>
+            </button>
+            <h3 className="text-base font-bold text-[#0F172A] truncate">Añadir caja</h3>
+            <div className="w-14" />
+          </div>
+
+          <form onSubmit={handleSubmit} className="p-4 space-y-4 overflow-y-auto">
+            <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] px-3.5 py-2.5">
+              <p className="text-xs text-[#64748B]">Medicamento</p>
+              <p className="text-sm font-bold text-[#0F172A] truncate">{medication.name}</p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowScanner(true)}
+              className="w-full min-h-[48px] rounded-xl border border-[#0D9488] bg-[#F0FDFA] text-[#0D9488] text-sm font-semibold inline-flex items-center justify-center gap-2 transition"
+            >
+              <QrCode className="w-4 h-4" />
+              <span>Leer lote y caducidad con DataMatrix</span>
+            </button>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#0F172A] mb-1.5">
+                Fecha de caducidad (obligatoria) *
+              </label>
+              <div className="relative">
+                <Calendar className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="date"
+                  required
+                  value={expiryDate}
+                  onChange={(e) => setExpiryDate(e.target.value)}
+                  className="w-full min-h-[48px] rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] pl-10 pr-3.5 text-sm tabular-nums text-[#0F172A] focus:bg-white focus:border-[#0284C7] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#0F172A] mb-1.5">
+                Unidades de la caja *
+              </label>
+              <input
+                type="number"
+                min="0.5"
+                step="0.5"
+                required
+                value={initialUnits}
+                onChange={(e) => setInitialUnits(e.target.value)}
+                className="w-full min-h-[48px] rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3.5 text-sm tabular-nums text-[#0F172A] focus:bg-white focus:border-[#0284C7] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#0F172A] mb-1.5">
+                Código / Lote (opcional)
+              </label>
+              <input
+                type="text"
+                value={batchCode}
+                onChange={(e) => setBatchCode(e.target.value)}
+                placeholder="Ej. L2409A"
+                className="w-full min-h-[48px] rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3.5 text-sm font-mono-code text-[#0F172A] focus:bg-white focus:border-[#0284C7] focus:outline-none"
+              />
+            </div>
+
+            {error && (
+              <p className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-medium text-[#DC2626]">
+                {error}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={saving}
+              className="w-full min-h-[52px] rounded-xl bg-[#0D9488] text-white text-sm font-bold hover:bg-teal-700 disabled:opacity-60 inline-flex items-center justify-center gap-2"
+            >
+              {saving ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <PackagePlus className="w-4 h-4" />
+              )}
+              <span>Guardar caja (+{initialUnits || 0} uds)</span>
+            </button>
+          </form>
+        </div>
+      </div>
+
+      {showScanner && (
+        <BarcodeScannerModal
+          title="Escanear DataMatrix"
+          subtitle="Extrae automáticamente el lote y la fecha de caducidad"
+          lookupCima={false}
+          onClose={() => setShowScanner(false)}
+          onResult={({ parsed }) => {
+            if (parsed.batchCode) setBatchCode(parsed.batchCode);
+            if (parsed.expiryDate) setExpiryDate(parsed.expiryDate);
+            setShowScanner(false);
+          }}
+        />
+      )}
+    </>
+  );
+};

@@ -1,0 +1,832 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
+import {
+  ArrowLeft,
+  ChevronDown,
+  FileUp,
+  Loader2,
+  LogOut,
+  PackagePlus,
+  Plus,
+  QrCode,
+  UserRound,
+} from 'lucide-react';
+import { auth, authFetch, logOut } from './lib/firebase';
+import { computeLiveMedicationState } from './lib/stockMath';
+import { useRealtimeGroup } from './hooks/useRealtimeGroup';
+import type {
+  AppTab,
+  FamilyGroupSummary,
+  GroupFullState,
+  Medication,
+  Patient,
+  UserProfile,
+} from './types/ptu';
+import { AddBoxModal } from './components/AddBoxModal';
+import { AuthScreen } from './components/AuthScreen';
+import { BarcodeScannerModal, type ScanResultPayload } from './components/BarcodeScannerModal';
+import { BotiquinView } from './components/BotiquinView';
+import { FamilyGroupsView } from './components/FamilyGroupsView';
+import { FarmaciaView } from './components/FarmaciaView';
+import { Icon3D, type Icon3DType } from './components/Icon3D';
+import { MedicationFormModal } from './components/MedicationFormModal';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { PatientFormModal } from './components/PatientFormModal';
+import { PatientsView } from './components/PatientsView';
+import { PtuImportSheet } from './components/PtuImportSheet';
+
+const STORAGE_GROUP_KEY = 'mi_ptu_active_group_id';
+
+const NAV_ITEMS: Array<{ id: AppTab; label: string; icon: Icon3DType }> = [
+  { id: 'botiquin', label: 'Botiquín', icon: 'botiquin' },
+  { id: 'farmacia', label: 'Farmacia', icon: 'farmacia' },
+  { id: 'pacientes', label: 'Pacientes', icon: 'paciente' },
+  { id: 'familia', label: 'Familias', icon: 'familia' },
+];
+
+export default function App() {
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+
+  // Invite URL detection (?invite=CODE)
+  const [pendingInviteCode, setPendingInviteCode] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('invite')?.trim() || null;
+  });
+  const [pendingInviteGroupName, setPendingInviteGroupName] = useState<string | null>(null);
+  const [inviteBanner, setInviteBanner] = useState<{ code: string; name: string } | null>(null);
+  const [acceptingInvite, setAcceptingInvite] = useState(false);
+
+  // App data state
+  const [dbUser, setDbUser] = useState<UserProfile | null>(null);
+  const [groups, setGroups] = useState<FamilyGroupSummary[]>([]);
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(() =>
+    localStorage.getItem(STORAGE_GROUP_KEY),
+  );
+  const [groupState, setGroupState] = useState<GroupFullState | null>(null);
+  const [loadingData, setLoadingData] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  // Navigation & selection state ('ALL' or patient UUID)
+  const [activeTab, setActiveTab] = useState<AppTab>('botiquin');
+  const [selectedPatientId, setSelectedPatientId] = useState<string>('ALL');
+
+  // Bottom Sheets state
+  const [showFabMenu, setShowFabMenu] = useState(false);
+  const [showProfileSheet, setShowProfileSheet] = useState(false);
+  const [showScannerSheet, setShowScannerSheet] = useState(false);
+  const [showPtuSheet, setShowPtuSheet] = useState(false);
+  const [medFormSheet, setMedFormSheet] = useState<{
+    open: boolean;
+    medication: Medication | null;
+    prefill?: {
+      cnCode?: string;
+      name?: string;
+      activeIngredient?: string;
+      dosePerUnit?: string;
+      indication?: string;
+      unitsPerBox?: number;
+      batchCode?: string;
+      expiryDate?: string;
+    } | null;
+  }>({ open: false, medication: null, prefill: null });
+  const [addBoxSheet, setAddBoxSheet] = useState<{
+    medication: Medication;
+    batchCode?: string;
+    expiryDate?: string;
+  } | null>(null);
+  const [patientModal, setPatientModal] = useState<{ open: boolean; patient: Patient | null }>({
+    open: false,
+    patient: null,
+  });
+
+  // First-time onboarding group creation
+  const [onboardingGroupName, setOnboardingGroupName] = useState('Casa Familia');
+  const [creatingFirstGroup, setCreatingFirstGroup] = useState(false);
+
+  // Live clock tick for real-time auto-discount calculations
+  const [nowTick, setNowTick] = useState<Date>(() => new Date());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowTick(new Date());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Preview invite code if present in URL
+  useEffect(() => {
+    if (!pendingInviteCode) return;
+    fetch(`/api/invites/${encodeURIComponent(pendingInviteCode)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { group?: { name: string } } | null) => {
+        if (data?.group?.name) {
+          setPendingInviteGroupName(data.group.name);
+        }
+      })
+      .catch(() => {});
+  }, [pendingInviteCode]);
+
+  // Listen to Firebase Auth state
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+      if (!user) {
+        setDbUser(null);
+        setGroups([]);
+        setGroupState(null);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  const loadGroupDetail = useCallback(async (groupId: string) => {
+    try {
+      const res = await authFetch(`/api/groups/${groupId}`);
+      if (!res.ok) {
+        if (res.status === 403 || res.status === 404) {
+          setGroupState(null);
+          return;
+        }
+        throw new Error('Error al cargar el grupo familiar.');
+      }
+      const data = (await res.json()) as GroupFullState;
+      setGroupState(data);
+      setSelectedPatientId((prev) => {
+        if (prev && prev !== 'ALL' && data.patients.some((p) => p.id === prev)) return prev;
+        return data.patients[0]?.id ?? '';
+      });
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'No se pudo cargar el grupo.');
+    }
+  }, []);
+
+  const loadMeAndGroups = useCallback(
+    async (preferredGroupId?: string) => {
+      setLoadingData(true);
+      setLoadError(null);
+      try {
+        const res = await authFetch('/api/me');
+        if (!res.ok) throw new Error('No se pudo cargar tu cuenta.');
+        const data = (await res.json()) as {
+          user: UserProfile;
+          groups: FamilyGroupSummary[];
+        };
+        setDbUser(data.user);
+        setGroups(data.groups);
+
+        const targetId =
+          preferredGroupId && data.groups.some((g) => g.id === preferredGroupId)
+            ? preferredGroupId
+            : activeGroupId && data.groups.some((g) => g.id === activeGroupId)
+              ? activeGroupId
+              : data.groups[0]?.id ?? null;
+
+        setActiveGroupId(targetId);
+        if (targetId) {
+          localStorage.setItem(STORAGE_GROUP_KEY, targetId);
+          await loadGroupDetail(targetId);
+        } else {
+          setGroupState(null);
+        }
+      } catch (err) {
+        setLoadError(err instanceof Error ? err.message : 'Error al sincronizar datos.');
+      } finally {
+        setLoadingData(false);
+      }
+    },
+    [activeGroupId, loadGroupDetail],
+  );
+
+  // Initial load on sign-in + invite banner
+  useEffect(() => {
+    if (!authReady || !firebaseUser) return;
+    void loadMeAndGroups();
+    if (pendingInviteCode) {
+      setInviteBanner({
+        code: pendingInviteCode,
+        name: pendingInviteGroupName || pendingInviteCode,
+      });
+    }
+  }, [authReady, firebaseUser]);
+
+  // Keep invite banner name updated once preview resolves
+  useEffect(() => {
+    if (inviteBanner && pendingInviteGroupName && inviteBanner.name !== pendingInviteGroupName) {
+      setInviteBanner({ ...inviteBanner, name: pendingInviteGroupName });
+    }
+  }, [inviteBanner, pendingInviteGroupName]);
+
+  // Real-time WebSocket sync for active family_group_id
+  const handleRealtimeSync = useCallback(() => {
+    if (activeGroupId) {
+      void loadGroupDetail(activeGroupId);
+    }
+  }, [activeGroupId, loadGroupDetail]);
+
+  useRealtimeGroup({
+    familyGroupId: activeGroupId,
+    enabled: !!firebaseUser && !!activeGroupId,
+    onSync: handleRealtimeSync,
+  });
+
+  const handleSelectGroup = (groupId: string) => {
+    setActiveGroupId(groupId);
+    localStorage.setItem(STORAGE_GROUP_KEY, groupId);
+    setSelectedPatientId('ALL');
+    void loadGroupDetail(groupId);
+  };
+
+  const clearInviteParam = () => {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('invite');
+    window.history.replaceState({}, '', url.pathname + url.search);
+    setPendingInviteCode(null);
+    setInviteBanner(null);
+  };
+
+  const handleAcceptInvite = async () => {
+    if (!inviteBanner) return;
+    setAcceptingInvite(true);
+    try {
+      const res = await authFetch(
+        `/api/invites/${encodeURIComponent(inviteBanner.code)}/accept`,
+        { method: 'POST' },
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        group?: { id: string };
+        error?: string;
+      };
+      if (!res.ok || !data.group) {
+        throw new Error(data.error || 'No se pudo aceptar la invitación.');
+      }
+      clearInviteParam();
+      await loadMeAndGroups(data.group.id);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Error al aceptar la invitación.');
+    } finally {
+      setAcceptingInvite(false);
+    }
+  };
+
+  const handleCreateFirstGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onboardingGroupName.trim()) return;
+    setCreatingFirstGroup(true);
+    setLoadError(null);
+    try {
+      const res = await authFetch('/api/groups', {
+        method: 'POST',
+        body: JSON.stringify({ name: onboardingGroupName.trim() }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        group?: { id: string };
+        error?: string;
+      };
+      if (!res.ok || !data.group) {
+        throw new Error(data.error || 'No se pudo crear el grupo familiar.');
+      }
+      await loadMeAndGroups(data.group.id);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Error al crear el grupo.');
+    } finally {
+      setCreatingFirstGroup(false);
+    }
+  };
+
+  const defaultPatientIdForActions = useMemo(() => {
+    const patients = groupState?.patients ?? [];
+    if (selectedPatientId !== 'ALL' && patients.some((p) => p.id === selectedPatientId)) {
+      return selectedPatientId;
+    }
+    return patients[0]?.id ?? '';
+  }, [groupState?.patients, selectedPatientId]);
+
+  const handleFabAction = (action: 'scan' | 'ptu' | 'manual') => {
+    setShowFabMenu(false);
+    const patients = groupState?.patients ?? [];
+    if (patients.length === 0) {
+      setPatientModal({ open: true, patient: null });
+      return;
+    }
+    if (action === 'scan') {
+      setShowScannerSheet(true);
+    } else if (action === 'ptu') {
+      setShowPtuSheet(true);
+    } else {
+      setMedFormSheet({ open: true, medication: null, prefill: null });
+    }
+  };
+
+  const handleScannerResult = ({ parsed, cima }: ScanResultPayload) => {
+    setShowScannerSheet(false);
+    const meds = groupState?.medications ?? [];
+
+    if (parsed.cnCode) {
+      const existing = meds.find(
+        (m) =>
+          (selectedPatientId === 'ALL' || m.patientId === selectedPatientId) &&
+          m.cnCode === parsed.cnCode,
+      );
+      if (existing) {
+        setAddBoxSheet({
+          medication: existing,
+          batchCode: parsed.batchCode ?? '',
+          expiryDate: parsed.expiryDate ?? '',
+        });
+        return;
+      }
+    }
+
+    setMedFormSheet({
+      open: true,
+      medication: null,
+      prefill: {
+        cnCode: cima?.cnCode || parsed.cnCode || '',
+        name: cima?.name || '',
+        activeIngredient: cima?.activeIngredient || '',
+        dosePerUnit: cima?.dosePerUnit || '',
+        indication: cima?.indication || '',
+        unitsPerBox: cima?.unitsPerBox || 30,
+        batchCode: parsed.batchCode || '',
+        expiryDate: parsed.expiryDate || '',
+      },
+    });
+  };
+
+  const totalPharmacyPending = useMemo(() => {
+    if (!groupState) return 0;
+    return groupState.medications.filter(
+      (m) => computeLiveMedicationState(m, nowTick).needsPurchase,
+    ).length;
+  }, [groupState, nowTick]);
+
+  // Loading auth
+  if (!authReady) {
+    return (
+      <div className="min-h-[100dvh] w-full bg-[#E2E8F0] flex justify-center">
+        <div className="w-full max-w-[430px] min-h-[100dvh] bg-[#F8FAFC] flex items-center justify-center">
+          <Loader2 className="w-8 h-8 text-[#0284C7] animate-spin" />
+        </div>
+      </div>
+    );
+  }
+
+  // Unauthenticated
+  if (!firebaseUser) {
+    return (
+      <>
+        <AuthScreen
+          pendingInviteCode={pendingInviteCode}
+          pendingInviteGroupName={pendingInviteGroupName}
+        />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
+  // Loading initial user data
+  if (loadingData && !dbUser) {
+    return (
+      <div className="min-h-[100dvh] w-full bg-[#E2E8F0] flex justify-center">
+        <div className="w-full max-w-[430px] min-h-[100dvh] bg-[#F8FAFC] flex flex-col items-center justify-center gap-3">
+          <Loader2 className="w-8 h-8 text-[#0284C7] animate-spin" />
+          <p className="text-sm font-medium text-[#64748B]">Cargando tu botiquín familiar...</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-[100dvh] w-full bg-[#E2E8F0] flex justify-center">
+      {/* Strict Mobile-Only App Shell (max-w-[430px]) */}
+      <div className="w-full max-w-[430px] min-h-[100dvh] bg-[#F8FAFC] flex flex-col relative border-x border-[#E2E8F0]">
+        {/* Top Header */}
+        <header className="sticky top-0 z-30 h-[68px] bg-white border-b border-[#E2E8F0] px-3 flex items-center justify-between gap-2 shrink-0">
+          {/* Left: Larger Logo + Active Family Group Quick Selector */}
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab('botiquin')}
+              aria-label="Ir a Botiquín"
+              className="min-h-[54px] min-w-[54px] flex items-center justify-center shrink-0"
+            >
+              <Icon3D name="logo" size={54} className="rounded-xl" />
+            </button>
+
+            {groups.length > 0 ? (
+              <div className="relative min-w-0 flex-1 max-w-[235px]">
+                <select
+                  aria-label="Seleccionar grupo familiar"
+                  value={activeGroupId || ''}
+                  onChange={(e) => handleSelectGroup(e.target.value)}
+                  className="appearance-none w-full min-h-[44px] pl-3 pr-7 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] text-xs font-extrabold text-[#0F172A] truncate cursor-pointer focus:border-[#0284C7] focus:outline-none"
+                >
+                  {groups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="w-4 h-4 text-[#64748B] absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+              </div>
+            ) : (
+              <span className="text-base font-extrabold text-[#0F172A] truncate">Mi PTU</span>
+            )}
+          </div>
+
+          {/* Right: Single Discreet Profile / Logout Button */}
+          <button
+            type="button"
+            onClick={() => setShowProfileSheet(true)}
+            aria-label="Perfil y cerrar sesión"
+            className="min-h-[44px] min-w-[44px] rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A] flex items-center justify-center shrink-0"
+          >
+            <UserRound className="w-4 h-4 text-[#0284C7]" />
+          </button>
+        </header>
+
+        {/* Scrollable Single-Column Main Body */}
+        <main className="flex-1 px-4 pt-4 pb-40 space-y-4">
+          {/* Pending Invite Acceptance Banner */}
+          {inviteBanner && (
+            <div className="rounded-[16px] bg-white border border-[#0D9488] p-4 space-y-3">
+              <div>
+                <p className="text-xs font-bold text-[#0D9488]">Invitación pendiente</p>
+                <p className="text-sm font-bold text-[#0F172A]">
+                  ¿Unirte al grupo «{inviteBanner.name}»?
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={clearInviteParam}
+                  className="flex-1 min-h-[48px] rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A] text-xs font-bold"
+                >
+                  Ignorar
+                </button>
+                <button
+                  type="button"
+                  disabled={acceptingInvite}
+                  onClick={handleAcceptInvite}
+                  className="flex-1 min-h-[48px] rounded-xl bg-[#0D9488] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                >
+                  {acceptingInvite && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>Aceptar</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {loadError && (
+            <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-semibold text-[#DC2626]">
+              {loadError}
+            </div>
+          )}
+
+          {/* First-Time Onboarding: Create First Family Group */}
+          {groups.length === 0 ? (
+            <div className="rounded-[16px] bg-white border border-[#E2E8F0] p-5 space-y-4 mt-2">
+              <div className="flex items-center gap-3.5">
+                <Icon3D name="familia" size={80} />
+                <div>
+                  <h1 className="text-base font-extrabold text-[#0F172A]">
+                    Crea tu grupo familiar
+                  </h1>
+                  <p className="text-xs text-[#64748B] mt-0.5">
+                    Añade pacientes e invita a otros familiares con un enlace.
+                  </p>
+                </div>
+              </div>
+
+              <form onSubmit={handleCreateFirstGroup} className="space-y-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#0F172A] mb-1.5">
+                    Nombre del grupo
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={onboardingGroupName}
+                    onChange={(e) => setOnboardingGroupName(e.target.value)}
+                    placeholder="Ej. Casa Abuelos"
+                    className="w-full min-h-[48px] rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3.5 text-sm text-[#0F172A] focus:bg-white focus:border-[#0284C7] focus:outline-none"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={creatingFirstGroup}
+                  className="w-full min-h-[52px] rounded-xl bg-[#0284C7] text-white text-sm font-bold inline-flex items-center justify-center gap-2"
+                >
+                  {creatingFirstGroup ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Plus className="w-4 h-4" />
+                  )}
+                  <span>Crear grupo y empezar</span>
+                </button>
+              </form>
+            </div>
+          ) : (
+            <>
+              {activeTab === 'botiquin' && (
+                <BotiquinView
+                  patients={groupState?.patients ?? []}
+                  medications={groupState?.medications ?? []}
+                  selectedPatientId={selectedPatientId}
+                  onSelectPatient={setSelectedPatientId}
+                  onAddPatient={() => setPatientModal({ open: true, patient: null })}
+                  onOpenAddBox={(med) => setAddBoxSheet({ medication: med })}
+                  onOpenEditMed={(med) =>
+                    setMedFormSheet({ open: true, medication: med, prefill: null })
+                  }
+                  onRefresh={() => {
+                    if (activeGroupId) void loadGroupDetail(activeGroupId);
+                  }}
+                  nowTick={nowTick}
+                />
+              )}
+
+              {activeTab === 'farmacia' && (
+                <FarmaciaView
+                  patients={groupState?.patients ?? []}
+                  medications={groupState?.medications ?? []}
+                  selectedPatientId={selectedPatientId}
+                  onSelectPatient={setSelectedPatientId}
+                  onEditPatient={(p) => setPatientModal({ open: true, patient: p })}
+                  onAddPatient={() => setPatientModal({ open: true, patient: null })}
+                  onOpenAddBox={(med) => setAddBoxSheet({ medication: med })}
+                  onRefresh={() => {
+                    if (activeGroupId) void loadGroupDetail(activeGroupId);
+                  }}
+                  nowTick={nowTick}
+                />
+              )}
+
+              {activeTab === 'pacientes' && (
+                <PatientsView
+                  patients={groupState?.patients ?? []}
+                  medications={groupState?.medications ?? []}
+                  onAddPatient={() => setPatientModal({ open: true, patient: null })}
+                  onEditPatient={(p) => setPatientModal({ open: true, patient: p })}
+                  onOpenBotiquin={(pid) => {
+                    setSelectedPatientId(pid);
+                    setActiveTab('botiquin');
+                  }}
+                  onOpenFarmacia={(pid) => {
+                    setSelectedPatientId(pid);
+                    setActiveTab('farmacia');
+                  }}
+                  nowTick={nowTick}
+                />
+              )}
+
+              {activeTab === 'familia' && dbUser && (
+                <FamilyGroupsView
+                  user={dbUser}
+                  groups={groups}
+                  activeGroupState={groupState}
+                  onSelectGroup={handleSelectGroup}
+                  onReloadAll={(selectId) => void loadMeAndGroups(selectId)}
+                />
+              )}
+            </>
+          )}
+        </main>
+
+        {/* Single Floating Action Button (FAB 56x56) above bottom bar */}
+        {groups.length > 0 && (
+          <div className="fixed bottom-[104px] left-1/2 -translate-x-1/2 w-full max-w-[430px] pointer-events-none z-30 flex justify-end px-4">
+            <button
+              type="button"
+              onClick={() => setShowFabMenu(true)}
+              aria-label="Añadir medicamento"
+              className="pointer-events-auto h-[56px] w-[56px] rounded-2xl bg-[#0284C7] text-white flex items-center justify-center border border-[#0284C7] active:scale-95 transition"
+            >
+              <Plus className="w-7 h-7" strokeWidth={2.5} />
+            </button>
+          </div>
+        )}
+
+        {/* Fixed Bottom Navigation Bar (92px height + safe-area) */}
+        {groups.length > 0 && (
+          <nav
+            aria-label="Navegación inferior"
+            className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[430px] z-40 bg-white border-t border-[#E2E8F0] pb-[env(safe-area-inset-bottom)]"
+          >
+            <div className="grid grid-cols-4 items-center h-[92px] px-1">
+              {NAV_ITEMS.map((item) => {
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveTab(item.id)}
+                    className={`relative flex flex-col items-center justify-center h-full min-h-[48px] transition ${
+                      active ? 'text-[#0284C7]' : 'text-[#64748B]'
+                    }`}
+                  >
+                    <Icon3D name={item.icon} size={56} />
+                    <span
+                      className={`text-xs tracking-tight mt-0.5 whitespace-nowrap ${
+                        active ? 'font-extrabold text-[#0284C7]' : 'font-semibold text-[#64748B]'
+                      }`}
+                    >
+                      {item.label}
+                    </span>
+                    {item.id === 'farmacia' && totalPharmacyPending > 0 && (
+                      <span className="absolute top-1.5 right-3 min-w-[22px] h-[22px] px-1 rounded-full bg-[#DC2626] text-white text-[11px] font-extrabold flex items-center justify-center tabular-nums">
+                        {totalPharmacyPending}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
+        )}
+
+        {/* FAB Quick Menu Bottom Sheet (Escanear caja, Importar PTU, Manual) */}
+        {showFabMenu && (
+          <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50">
+            <div className="w-full max-w-[430px] rounded-t-3xl bg-white border-t border-[#E2E8F0] p-4 space-y-3 pb-safe">
+              <div className="w-10 h-1.5 bg-[#E2E8F0] rounded-full mx-auto" />
+              <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
+                <button
+                  type="button"
+                  onClick={() => setShowFabMenu(false)}
+                  className="min-h-[48px] px-2 -ml-2 rounded-xl inline-flex items-center gap-1.5 text-sm font-semibold text-[#0284C7]"
+                >
+                  <ArrowLeft className="w-5 h-5" />
+                  <span>Volver</span>
+                </button>
+                <h3 className="text-base font-bold text-[#0F172A]">Añadir medicamento</h3>
+                <div className="w-14" />
+              </div>
+
+              <div className="space-y-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => handleFabAction('scan')}
+                  className="w-full min-h-[56px] px-4 rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] text-left flex items-center gap-3.5 active:scale-[0.99] transition"
+                >
+                  <div className="h-11 w-11 rounded-xl bg-[#E0F2FE] text-[#0284C7] flex items-center justify-center shrink-0">
+                    <QrCode className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-bold text-[#0F172A]">Escanear caja</p>
+                    <p className="text-xs text-[#64748B]">
+                      Código EAN-13 (CIMA) o DataMatrix (lote y caducidad)
+                    </p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleFabAction('ptu')}
+                  className="w-full min-h-[56px] px-4 rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] text-left flex items-center gap-3.5 active:scale-[0.99] transition"
+                >
+                  <div className="h-11 w-11 rounded-xl bg-[#CCFBF1] text-[#0D9488] flex items-center justify-center shrink-0">
+                    <FileUp className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-bold text-[#0F172A]">Importar PTU</p>
+                    <p className="text-xs text-[#64748B]">
+                      Extrae medicamentos y horarios desde foto o PDF
+                    </p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleFabAction('manual')}
+                  className="w-full min-h-[56px] px-4 rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] text-left flex items-center gap-3.5 active:scale-[0.99] transition"
+                >
+                  <div className="h-11 w-11 rounded-xl bg-[#E0F2FE] text-[#0284C7] flex items-center justify-center shrink-0">
+                    <PackagePlus className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-bold text-[#0F172A]">Manual</p>
+                    <p className="text-xs text-[#64748B]">
+                      Busca en CIMA por nombre o escribe la pauta
+                    </p>
+                  </div>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Profile & Logout Bottom Sheet */}
+        {showProfileSheet && dbUser && (
+          <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50">
+            <div className="w-full max-w-[430px] rounded-t-3xl bg-white border-t border-[#E2E8F0] p-4 space-y-4 pb-safe">
+              <div className="w-10 h-1.5 bg-[#E2E8F0] rounded-full mx-auto" />
+              <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
+                <button
+                  type="button"
+                  onClick={() => setShowProfileSheet(false)}
+                  className="min-h-[48px] px-2 -ml-2 rounded-xl inline-flex items-center gap-1.5 text-sm font-semibold text-[#0284C7]"
+                >
+                  <ArrowLeft className="w-5 h-5" />
+                  <span>Volver</span>
+                </button>
+                <h3 className="text-base font-bold text-[#0F172A]">Tu cuenta</h3>
+                <div className="w-14" />
+              </div>
+
+              <div className="rounded-2xl bg-[#F8FAFC] border border-[#E2E8F0] p-4 space-y-1">
+                <p className="text-sm font-bold text-[#0F172A]">
+                  {dbUser.displayName || 'Usuario'}
+                </p>
+                <p className="text-xs text-[#64748B]">{dbUser.email}</p>
+              </div>
+
+              <PWAInstallButton />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowProfileSheet(false);
+                  void logOut();
+                }}
+                className="w-full min-h-[48px] rounded-xl border border-red-200 bg-red-50 text-[#DC2626] text-sm font-bold inline-flex items-center justify-center gap-2"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Cerrar sesión</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Barcode Scanner Bottom Sheet */}
+        {showScannerSheet && (
+          <BarcodeScannerModal
+            onClose={() => setShowScannerSheet(false)}
+            onResult={handleScannerResult}
+          />
+        )}
+
+        {/* PTU Import Bottom Sheet */}
+        {showPtuSheet && activeGroupId && (
+          <PtuImportSheet
+            familyGroupId={activeGroupId}
+            patients={groupState?.patients ?? []}
+            initialPatientId={defaultPatientIdForActions}
+            onSaved={(savedPatientId) => {
+              if (savedPatientId) setSelectedPatientId(savedPatientId);
+              void loadMeAndGroups(activeGroupId);
+              setActiveTab('botiquin');
+            }}
+            onClose={() => setShowPtuSheet(false)}
+          />
+        )}
+
+        {/* Medication Create / Edit Bottom Sheet */}
+        {medFormSheet.open && (
+          <MedicationFormModal
+            patients={groupState?.patients ?? []}
+            initialPatientId={defaultPatientIdForActions}
+            medication={medFormSheet.medication}
+            prefill={medFormSheet.prefill}
+            onSaved={() => {
+              if (activeGroupId) void loadGroupDetail(activeGroupId);
+            }}
+            onClose={() =>
+              setMedFormSheet({ open: false, medication: null, prefill: null })
+            }
+          />
+        )}
+
+        {/* Add Box Bottom Sheet */}
+        {addBoxSheet && (
+          <AddBoxModal
+            medication={addBoxSheet.medication}
+            initialBatchCode={addBoxSheet.batchCode}
+            initialExpiryDate={addBoxSheet.expiryDate}
+            onSaved={() => {
+              if (activeGroupId) void loadGroupDetail(activeGroupId);
+            }}
+            onClose={() => setAddBoxSheet(null)}
+          />
+        )}
+
+        {/* Patient Create / Edit Bottom Sheet */}
+        {patientModal.open && activeGroupId && (
+          <PatientFormModal
+            familyGroupId={activeGroupId}
+            patient={patientModal.patient}
+            onSaved={(newPatientId) => {
+              if (newPatientId) setSelectedPatientId(newPatientId);
+              void loadMeAndGroups(activeGroupId);
+            }}
+            onClose={() => setPatientModal({ open: false, patient: null })}
+          />
+        )}
+
+        <OfflineIndicator />
+      </div>
+    </div>
+  );
+}
