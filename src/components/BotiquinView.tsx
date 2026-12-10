@@ -70,12 +70,6 @@ export const BotiquinView: React.FC<BotiquinViewProps> = ({
   const [deletingMedId, setDeletingMedId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const patientNameMap = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const p of patients) map.set(p.id, p.name);
-    return map;
-  }, [patients]);
-
   const effectivePatientId = useMemo(() => {
     if (selectedPatientId && patients.some((p) => p.id === selectedPatientId)) {
       return selectedPatientId;
@@ -246,7 +240,6 @@ export const BotiquinView: React.FC<BotiquinViewProps> = ({
                 : med.indication || 'Sin principio activo especificado';
 
             const patternLabel = formatPtuPattern(med.discountMode, med.scheduleTimes);
-            const patientName = patientNameMap.get(med.patientId);
             const isBusy = busyMedId === med.id;
 
             return (
@@ -270,14 +263,6 @@ export const BotiquinView: React.FC<BotiquinViewProps> = ({
                     </p>
                     <div className="pt-0.5 flex flex-wrap items-center gap-1.5 text-xs font-semibold text-[#0284C7] tabular-nums">
                       <span>{patternLabel}</span>
-                      {selectedPatientId === 'ALL' && patientName && (
-                        <>
-                          <span className="text-[#64748B]" aria-hidden="true">
-                            ·
-                          </span>
-                          <span className="text-[#64748B] font-medium">{patientName}</span>
-                        </>
-                      )}
                       {live.hasExpiredBox && (
                         <>
                           <span className="text-[#64748B]" aria-hidden="true">

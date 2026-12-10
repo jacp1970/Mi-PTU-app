@@ -199,8 +199,15 @@ export function computeLiveMedicationState(med: MedicationLike, now: Date = new 
     ? Math.max(1, Math.ceil((targetUnits - currentStock) / unitsPerBox))
     : 0;
 
-  const todayIso = now.toISOString().slice(0, 10);
-  const in30Days = new Date(now.getTime() + 30 * 86_400_000).toISOString().slice(0, 10);
+  const formatLocalIsoDate = (d: Date) => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+  const todayIso = formatLocalIsoDate(now);
+  const in30Date = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 30);
+  const in30Days = formatLocalIsoDate(in30Date);
 
   const activeBoxes = liveBoxes.filter((b) => b.liveRemainingUnits > 0);
   const hasExpiredBox = activeBoxes.some((b) => b.expiryDate < todayIso);

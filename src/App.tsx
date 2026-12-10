@@ -9,6 +9,7 @@ import {
   PackagePlus,
   Plus,
   QrCode,
+  RefreshCw,
   UserRound,
 } from 'lucide-react';
 import {
@@ -75,9 +76,9 @@ export default function App() {
   const [loadingData, setLoadingData] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  // Navigation & selection state ('ALL' or patient UUID)
+  // Navigation & selection state (active patient UUID or empty)
   const [activeTab, setActiveTab] = useState<AppTab>('botiquin');
-  const [selectedPatientId, setSelectedPatientId] = useState<string>('ALL');
+  const [selectedPatientId, setSelectedPatientId] = useState<string>('');
 
   // Bottom Sheets state
   const [showFabMenu, setShowFabMenu] = useState(false);
@@ -187,12 +188,13 @@ export default function App() {
           setGroupState(null);
           return;
         }
-        throw new Error('Error al cargar el grupo familiar.');
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Error al cargar el grupo familiar.');
       }
       const data = (await res.json()) as GroupFullState;
       setGroupState(data);
       setSelectedPatientId((prev) => {
-        if (prev && prev !== 'ALL' && data.patients.some((p) => p.id === prev)) return prev;
+        if (prev && data.patients.some((p) => p.id === prev)) return prev;
         return data.patients[0]?.id ?? '';
       });
     } catch (err) {
@@ -206,7 +208,10 @@ export default function App() {
       setLoadError(null);
       try {
         const res = await authFetch('/api/me');
-        if (!res.ok) throw new Error('No se pudo cargar tu cuenta.');
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || 'No se pudo cargar tu cuenta.');
+        }
         const data = (await res.json()) as {
           user: UserProfile;
           groups: FamilyGroupSummary[];
@@ -226,6 +231,8 @@ export default function App() {
           localStorage.setItem(STORAGE_GROUP_KEY, targetId);
           await loadGroupDetail(targetId);
         } else {
+          localStorage.removeItem(STORAGE_GROUP_KEY);
+          setSelectedPatientId('');
           setGroupState(null);
         }
       } catch (err) {
@@ -237,9 +244,11 @@ export default function App() {
     [activeGroupId, loadGroupDetail],
   );
 
-  // Initial load on sign-in + invite banner
+  const supabaseUserId = supabaseUser?.id ?? null;
+
+  // Initial load on sign-in + invite banner (keyed by stable user ID to avoid duplicate reloads on token refresh)
   useEffect(() => {
-    if (!authReady || !supabaseUser) return;
+    if (!authReady || !supabaseUserId) return;
     void loadMeAndGroups();
     if (pendingInviteCode) {
       setInviteBanner({
@@ -247,7 +256,7 @@ export default function App() {
         name: pendingInviteGroupName || pendingInviteCode,
       });
     }
-  }, [authReady, supabaseUser]);
+  }, [authReady, supabaseUserId]);
 
   // Keep invite banner name updated once preview resolves
   useEffect(() => {
@@ -272,7 +281,7 @@ export default function App() {
   const handleSelectGroup = (groupId: string) => {
     setActiveGroupId(groupId);
     localStorage.setItem(STORAGE_GROUP_KEY, groupId);
-    setSelectedPatientId('ALL');
+    setSelectedPatientId('');
     void loadGroupDetail(groupId);
   };
 
@@ -335,7 +344,7 @@ export default function App() {
 
   const defaultPatientIdForActions = useMemo(() => {
     const patients = groupState?.patients ?? [];
-    if (selectedPatientId !== 'ALL' && patients.some((p) => p.id === selectedPatientId)) {
+    if (selectedPatientId && patients.some((p) => p.id === selectedPatientId)) {
       return selectedPatientId;
     }
     return patients[0]?.id ?? '';
@@ -343,6 +352,10 @@ export default function App() {
 
   const handleFabAction = (action: 'scan' | 'ptu' | 'manual') => {
     setShowFabMenu(false);
+    if (action === 'ptu') {
+      setShowPtuSheet(true);
+      return;
+    }
     const patients = groupState?.patients ?? [];
     if (patients.length === 0) {
       setPatientModal({ open: true, patient: null });
@@ -350,8 +363,6 @@ export default function App() {
     }
     if (action === 'scan') {
       setShowScannerSheet(true);
-    } else if (action === 'ptu') {
-      setShowPtuSheet(true);
     } else {
       setMedFormSheet({ open: true, medication: null, prefill: null });
     }
@@ -364,7 +375,7 @@ export default function App() {
     if (parsed.cnCode) {
       const existing = meds.find(
         (m) =>
-          (selectedPatientId === 'ALL' || m.patientId === selectedPatientId) &&
+          (!defaultPatientIdForActions || m.patientId === defaultPatientIdForActions) &&
           m.cnCode === parsed.cnCode,
       );
       if (existing) {
@@ -399,6 +410,22 @@ export default function App() {
       (m) => computeLiveMedicationState(m, nowTick).needsPurchase,
     ).length;
   }, [groupState, nowTick]);
+
+  const liveEditingMedication = useMemo(() => {
+    if (!medFormSheet.medication) return null;
+    return (
+      groupState?.medications.find((m) => m.id === medFormSheet.medication!.id) ??
+      medFormSheet.medication
+    );
+  }, [groupState?.medications, medFormSheet.medication]);
+
+  const liveAddBoxMedication = useMemo(() => {
+    if (!addBoxSheet) return null;
+    return (
+      groupState?.medications.find((m) => m.id === addBoxSheet.medication.id) ??
+      addBoxSheet.medication
+    );
+  }, [groupState?.medications, addBoxSheet]);
 
   // Missing Supabase environment variables warning
   if (!isSupabaseConfigured) {
@@ -563,13 +590,46 @@ export default function App() {
           )}
 
           {loadError && (
-            <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-semibold text-[#DC2626]">
-              {loadError}
+            <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs font-semibold text-[#DC2626]">
+              <span className="min-w-0 flex-1">{loadError}</span>
+              <button
+                type="button"
+                onClick={() => void loadMeAndGroups(activeGroupId ?? undefined)}
+                className="min-h-[36px] px-2.5 rounded-lg bg-white border border-red-200 text-[#DC2626] font-bold inline-flex items-center gap-1 shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Reintentar</span>
+              </button>
             </div>
           )}
 
-          {/* First-Time Onboarding: Create First Family Group */}
-          {groups.length === 0 ? (
+          {/* First-Time Onboarding: Create First Family Group (only when user profile actually loaded) */}
+          {groups.length === 0 && !dbUser && loadError ? (
+            <div className="rounded-[16px] bg-white border border-[#E2E8F0] p-5 text-center space-y-3 mt-2">
+              <AlertTriangle className="w-8 h-8 text-[#DC2626] mx-auto" />
+              <div className="space-y-1">
+                <h1 className="text-base font-extrabold text-[#0F172A]">
+                  No se pudieron cargar tus datos
+                </h1>
+                <p className="text-xs text-[#64748B] leading-relaxed">
+                  Comprueba tu conexión o las políticas RLS de Supabase y vuelve a intentarlo.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadMeAndGroups()}
+                disabled={loadingData}
+                className="w-full min-h-[48px] rounded-xl bg-[#0284C7] text-white text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-60"
+              >
+                {loadingData ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-4 h-4" />
+                )}
+                <span>Reintentar conexión</span>
+              </button>
+            </div>
+          ) : groups.length === 0 ? (
             <div className="rounded-[16px] bg-white border border-[#E2E8F0] p-5 space-y-4 mt-2">
               <div className="flex items-center gap-3.5">
                 <Icon3D name="familia" size={80} />
@@ -801,8 +861,8 @@ export default function App() {
           </div>
         )}
 
-        {/* Profile & Logout Bottom Sheet */}
-        {showProfileSheet && dbUser && (
+        {/* Profile & Logout Bottom Sheet (always accessible even if dbUser failed to load) */}
+        {showProfileSheet && supabaseUser && (
           <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50">
             <div className="w-full max-w-[430px] rounded-t-3xl bg-white border-t border-[#E2E8F0] p-4 space-y-4 pb-safe">
               <div className="w-10 h-1.5 bg-[#E2E8F0] rounded-full mx-auto" />
@@ -821,9 +881,15 @@ export default function App() {
 
               <div className="rounded-2xl bg-[#F8FAFC] border border-[#E2E8F0] p-4 space-y-1">
                 <p className="text-sm font-bold text-[#0F172A]">
-                  {dbUser.displayName || 'Usuario'}
+                  {dbUser?.displayName ||
+                    (supabaseUser.user_metadata?.full_name as string | undefined) ||
+                    (supabaseUser.user_metadata?.name as string | undefined) ||
+                    supabaseUser.email?.split('@')[0] ||
+                    'Usuario'}
                 </p>
-                <p className="text-xs text-[#64748B]">{dbUser.email}</p>
+                <p className="text-xs text-[#64748B]">
+                  {dbUser?.email || supabaseUser.email || ''}
+                </p>
               </div>
 
               <PWAInstallButton />
@@ -871,7 +937,7 @@ export default function App() {
           <MedicationFormModal
             patients={groupState?.patients ?? []}
             initialPatientId={defaultPatientIdForActions}
-            medication={medFormSheet.medication}
+            medication={liveEditingMedication}
             prefill={medFormSheet.prefill}
             onSaved={() => {
               if (activeGroupId) void loadGroupDetail(activeGroupId);
@@ -883,9 +949,9 @@ export default function App() {
         )}
 
         {/* Add Box Bottom Sheet */}
-        {addBoxSheet && (
+        {addBoxSheet && liveAddBoxMedication && (
           <AddBoxModal
-            medication={addBoxSheet.medication}
+            medication={liveAddBoxMedication}
             initialBatchCode={addBoxSheet.batchCode}
             initialExpiryDate={addBoxSheet.expiryDate}
             onSaved={() => {

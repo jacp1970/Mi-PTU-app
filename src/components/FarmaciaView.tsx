@@ -39,25 +39,25 @@ export const FarmaciaView: React.FC<FarmaciaViewProps> = ({
 }) => {
   const [confirmDeleteMedId, setConfirmDeleteMedId] = useState<string | null>(null);
   const [deletingMedId, setDeletingMedId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const handleDeleteMedication = async (medId: string) => {
     setDeletingMedId(medId);
+    setActionError(null);
     try {
       const res = await authFetch(`/api/medications/${medId}`, { method: 'DELETE' });
-      if (res.ok) {
-        setConfirmDeleteMedId(null);
-        onRefresh();
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error || 'No se pudo eliminar el medicamento.');
       }
+      setConfirmDeleteMedId(null);
+      onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Error al eliminar el medicamento.');
     } finally {
       setDeletingMedId(null);
     }
   };
-
-  const patientMap = useMemo(() => {
-    const map = new Map<string, Patient>();
-    for (const p of patients) map.set(p.id, p);
-    return map;
-  }, [patients]);
 
   const effectivePatientId = useMemo(() => {
     if (selectedPatientId && patients.some((p) => p.id === selectedPatientId)) {
@@ -77,11 +77,10 @@ export const FarmaciaView: React.FC<FarmaciaViewProps> = ({
       .map((med) => ({
         med,
         live: computeLiveMedicationState(med, nowTick),
-        patientName: patientMap.get(med.patientId)?.name ?? '',
       }))
       .filter((item) => item.live.needsPurchase)
       .sort((a, b) => a.live.currentStock - b.live.currentStock);
-  }, [medications, effectivePatientId, patientMap, nowTick]);
+  }, [medications, effectivePatientId, nowTick]);
 
   if (patients.length === 0) {
     return (
@@ -190,6 +189,12 @@ export const FarmaciaView: React.FC<FarmaciaViewProps> = ({
           </span>
         </div>
 
+        {actionError && (
+          <p className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-semibold text-[#DC2626]">
+            {actionError}
+          </p>
+        )}
+
         {shoppingList.length === 0 ? (
           <div className="rounded-[16px] bg-white border border-[#E2E8F0] p-6 text-center space-y-2.5">
             <CheckCircle2 className="w-10 h-10 text-[#16A34A] mx-auto" />
@@ -200,7 +205,7 @@ export const FarmaciaView: React.FC<FarmaciaViewProps> = ({
           </div>
         ) : (
           <div className="space-y-3">
-            {shoppingList.map(({ med, live, patientName }) => (
+            {shoppingList.map(({ med, live }) => (
               <article
                 key={med.id}
                 className="rounded-[16px] bg-white border border-[#E2E8F0] p-4 space-y-3.5"
@@ -222,7 +227,6 @@ export const FarmaciaView: React.FC<FarmaciaViewProps> = ({
                     <p className="text-xs font-semibold text-[#64748B] tabular-nums">
                       Sugerido: {live.recommendedBoxes}{' '}
                       {live.recommendedBoxes === 1 ? 'caja' : 'cajas'} ({med.unitsPerBox} uds)
-                      {selectedPatientId === 'ALL' && patientName ? ` · ${patientName}` : ''}
                     </p>
                   </div>
 

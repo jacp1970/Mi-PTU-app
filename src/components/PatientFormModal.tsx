@@ -50,6 +50,7 @@ export const PatientFormModal: React.FC<PatientFormModalProps> = ({
   const [extractionSuccess, setExtractionSuccess] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleAnalyzeCardFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -369,15 +370,45 @@ export const PatientFormModal: React.FC<PatientFormModalProps> = ({
             </button>
 
             {isEditing && (
-              <button
-                type="button"
-                onClick={handleDelete}
-                disabled={deleting}
-                className="w-full min-h-[48px] rounded-xl border border-red-200 bg-red-50 text-[#DC2626] text-sm font-semibold inline-flex items-center justify-center gap-1.5"
-              >
-                <Trash2 className="w-4 h-4" />
-                <span>{deleting ? 'Eliminando...' : 'Eliminar paciente'}</span>
-              </button>
+              confirmDelete ? (
+                <div className="rounded-2xl border border-red-200 bg-red-50 p-3.5 space-y-2.5">
+                  <p className="text-xs font-bold text-[#DC2626] text-center">
+                    ¿Seguro que quieres eliminar a «{patient?.name}» y todos sus medicamentos?
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(false)}
+                      className="flex-1 min-h-[48px] rounded-xl border border-[#E2E8F0] bg-white text-[#0F172A] text-xs font-bold"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDelete}
+                      disabled={deleting}
+                      className="flex-1 min-h-[48px] rounded-xl bg-[#DC2626] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+                    >
+                      {deleting ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-4 h-4" />
+                      )}
+                      <span>Sí, eliminar</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  disabled={deleting}
+                  className="w-full min-h-[48px] rounded-xl border border-red-200 bg-red-50 text-[#DC2626] text-sm font-semibold inline-flex items-center justify-center gap-1.5"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>Eliminar paciente</span>
+                </button>
+              )
             )}
           </div>
         </form>

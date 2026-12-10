@@ -51,37 +51,46 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
   const processCode = async (rawCode: string) => {
     const trimmed = rawCode.trim();
-    if (!trimmed) return;
-
-    await stopCamera();
-    const parsed = parseMedicationBarcode(trimmed);
-    let cima: CimaMedication | null = null;
-
-    if (lookupCima && parsed.cnCode) {
-      setLoadingCima(true);
-      setStatusMessage(`Consultando CN ${parsed.cnCode} en CIMA (AEMPS)...`);
-      try {
-        const res = await authFetch(`/api/cima/${parsed.cnCode}`);
-        if (res.ok) {
-          const data = (await res.json()) as { medication?: CimaMedication };
-          cima = data.medication ?? null;
-        }
-      } catch {
-        // Proceed with parsed barcode even if CIMA is unreachable
-      } finally {
-        setLoadingCima(false);
-      }
+    if (!trimmed) {
+      handledRef.current = false;
+      return;
     }
 
-    onResult({ parsed, cima });
+    try {
+      await stopCamera();
+      const parsed = parseMedicationBarcode(trimmed);
+      let cima: CimaMedication | null = null;
+
+      if (lookupCima && parsed.cnCode) {
+        setLoadingCima(true);
+        setStatusMessage(`Consultando CN ${parsed.cnCode} en CIMA (AEMPS)...`);
+        try {
+          const res = await authFetch(`/api/cima/${parsed.cnCode}`);
+          if (res.ok) {
+            const data = (await res.json()) as { medication?: CimaMedication };
+            cima = data.medication ?? null;
+          }
+        } catch {
+          // Proceed with parsed barcode even if CIMA is unreachable
+        } finally {
+          setLoadingCima(false);
+        }
+      }
+
+      onResult({ parsed, cima });
+    } catch {
+      handledRef.current = false;
+      setLoadingCima(false);
+    }
   };
 
   useEffect(() => {
     let mounted = true;
 
     const startCamera = async () => {
+      let html5QrCode: Html5Qrcode | null = null;
       try {
-        const html5QrCode = new Html5Qrcode('mi-ptu-qr-reader', {
+        html5QrCode = new Html5Qrcode('mi-ptu-qr-reader', {
           formatsToSupport: [
             Html5QrcodeSupportedFormats.EAN_13,
             Html5QrcodeSupportedFormats.DATA_MATRIX,
@@ -108,10 +117,21 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
           },
         );
 
-        if (mounted) {
-          setCameraActive(true);
-          setCameraError(null);
+        if (!mounted) {
+          try {
+            if (html5QrCode.isScanning) {
+              await html5QrCode.stop();
+            }
+            html5QrCode.clear();
+          } catch {
+            // Ignore cleanup errors
+          }
+          scannerRef.current = null;
+          return;
         }
+
+        setCameraActive(true);
+        setCameraError(null);
       } catch {
         if (mounted) {
           setCameraError(

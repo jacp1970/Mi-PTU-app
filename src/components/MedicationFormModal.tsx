@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Clock, Loader2, Plus, Search, Trash2 } from 'lucide-react';
 import { authFetch } from '../lib/supabase';
 import { computeLiveMedicationState } from '../lib/stockMath';
@@ -73,6 +73,26 @@ export const MedicationFormModal: React.FC<MedicationFormModalProps> = ({
   const [adjustStockValue, setAdjustStockValue] = useState(
     liveState ? String(liveState.currentStock) : '',
   );
+  const lastSyncedStockKeyRef = useRef<string>(
+    medication
+      ? `${medication.id}:${medication.stockBase}:${medication.boxes.length}:${medication.referenceTimestamp}`
+      : '',
+  );
+
+  useEffect(() => {
+    if (!medication || !liveState) return;
+    const nextKey = `${medication.id}:${medication.stockBase}:${medication.boxes.length}:${medication.referenceTimestamp}`;
+    if (nextKey !== lastSyncedStockKeyRef.current) {
+      lastSyncedStockKeyRef.current = nextKey;
+      setAdjustStockValue(String(liveState.currentStock));
+    }
+  }, [
+    medication?.id,
+    medication?.stockBase,
+    medication?.boxes.length,
+    medication?.referenceTimestamp,
+    liveState?.currentStock,
+  ]);
 
   // CIMA lookup state
   const [cimaLoading, setCimaLoading] = useState(false);

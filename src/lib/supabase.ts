@@ -4,6 +4,7 @@ import {
   type User as SupabaseAuthUser,
 } from '@supabase/supabase-js';
 import {
+  calculateDailyDose,
   calculateElapsedScheduledUnits,
   roundUnits,
   sortBoxesFEFO,
@@ -263,15 +264,34 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function normalizeIsoDate(value: unknown): string | null {
+  if (!value) return null;
+  const trimmed = String(value).trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : null;
+}
+
+function resolveMinStockUnits(
+  rawMinStock: unknown,
+  minStockType: unknown,
+  schedule: ScheduleTime[],
+): number {
+  const num = Math.max(0, Number(rawMinStock) || 0);
+  if (minStockType === 'days') {
+    const daily = calculateDailyDose(schedule);
+    return daily > 0 ? roundUnits(num * daily) : num;
+  }
+  return num;
+}
+
 function mapSupabasePatient(row: Record<string, unknown>): Patient {
   return {
     id: String(row.id),
     familyGroupId: String(row.family_group_id),
     name: String(row.name || ''),
     birthDate: row.birth_date ? String(row.birth_date) : null,
-    cipCode: row.cip_code ? String(row.cip_code) : null,
-    notes: row.notes ? String(row.notes) : null,
-    healthCardUrl: row.health_card_url ? String(row.health_card_url) : null,
+    cipCode: row.health_card_cip ? String(row.health_card_cip) : null,
+    notes: null,
+    healthCardUrl: null,
     healthCardMime: null,
     healthCardFilename: null,
     createdAt: String(row.created_at || new Date().toISOString()),
@@ -282,7 +302,7 @@ function mapSupabaseBox(row: Record<string, unknown>): MedicationBox {
   return {
     id: String(row.id),
     medicationId: String(row.medication_id),
-    batchCode: String(row.batch_code || ''),
+    batchCode: String(row.barcode || ''),
     expiryDate: String(row.expiry_date || ''),
     initialUnits: Number(row.initial_units) || 0,
     remainingUnits: Number(row.remaining_units) || 0,
@@ -294,23 +314,23 @@ function mapSupabaseMedication(
   row: Record<string, unknown>,
   boxes: MedicationBox[],
 ): Medication {
-  const rawSchedule = Array.isArray(row.schedule_times)
-    ? (row.schedule_times as ScheduleTime[])
-    : [];
+  const rawSchedule = Array.isArray(row.schedule) ? (row.schedule as ScheduleTime[]) : [];
   return {
     id: String(row.id),
     patientId: String(row.patient_id),
-    cnCode: row.cn_code ? String(row.cn_code) : null,
+    cnCode: row.national_code ? String(row.national_code) : null,
     name: String(row.name || ''),
-    activeIngredient: row.active_ingredient ? String(row.active_ingredient) : null,
-    dosePerUnit: row.dose_per_unit ? String(row.dose_per_unit) : null,
-    indication: row.indication ? String(row.indication) : null,
-    discountMode: row.discount_mode === 'manual' ? 'manual' : 'auto',
+    activeIngredient: row.active_ingredients ? String(row.active_ingredients) : null,
+    dosePerUnit: row.dosage ? String(row.dosage) : null,
+    indication: row.description ? String(row.description) : null,
+    discountMode: row.deduction_mode === 'manual' ? 'manual' : 'auto',
     scheduleTimes: rawSchedule,
     minStock: Number(row.min_stock) || 10,
-    minStockType: row.min_stock_type === 'days' ? 'days' : 'units',
+    minStockType: 'units',
     stockBase: Number(row.stock_base) || 0,
-    referenceTimestamp: String(row.reference_timestamp || new Date().toISOString()),
+    referenceTimestamp: String(
+      row.stock_reference_at || row.created_at || new Date().toISOString(),
+    ),
     unitsPerBox: Number(row.units_per_box) || 30,
     createdAt: String(row.created_at || new Date().toISOString()),
     boxes: sortBoxesFEFO(boxes),
@@ -337,19 +357,26 @@ async function consolidateMedicationInSupabase(medId: string): Promise<{
     throw new Error('Medicamento no encontrado.');
   }
 
-  const { data: boxRows } = await supabase
+  const { data: boxRows, error: boxErr } = await supabase
     .from('medication_boxes')
     .select('*')
     .eq('medication_id', medId);
+  if (boxErr) {
+    throw new Error(boxErr.message || 'No se pudieron cargar las cajas del medicamento.');
+  }
 
   const boxes = sortBoxesFEFO((boxRows ?? []).map((b) => mapSupabaseBox(b)));
   const now = new Date();
-  const scheduleTimes = Array.isArray(medRow.schedule_times)
-    ? (medRow.schedule_times as ScheduleTime[])
+  const scheduleTimes = Array.isArray(medRow.schedule)
+    ? (medRow.schedule as ScheduleTime[])
     : [];
   const elapsed =
-    medRow.discount_mode === 'auto'
-      ? calculateElapsedScheduledUnits(scheduleTimes, String(medRow.reference_timestamp), now)
+    medRow.deduction_mode === 'auto'
+      ? calculateElapsedScheduledUnits(
+          scheduleTimes,
+          String(medRow.stock_reference_at || medRow.created_at || now.toISOString()),
+          now,
+        )
       : 0;
 
   if (elapsed > 0) {
@@ -361,23 +388,30 @@ async function consolidateMedicationInSupabase(medId: string): Promise<{
         const nextRem = roundUnits(box.remainingUnits - deducted);
         remainingToDeduct = roundUnits(remainingToDeduct - deducted);
         box.remainingUnits = nextRem;
-        await supabase
+        const { error: updBoxErr } = await supabase
           .from('medication_boxes')
           .update({ remaining_units: nextRem })
           .eq('id', box.id);
+        if (updBoxErr) {
+          throw new Error(updBoxErr.message || 'No se pudo actualizar el stock de la caja.');
+        }
       }
     }
     const nextStockBase = Math.max(0, roundUnits((Number(medRow.stock_base) || 0) - elapsed));
     const nowIso = now.toISOString();
-    await supabase
+    const { error: updMedErr } = await supabase
       .from('medications')
       .update({
         stock_base: nextStockBase,
-        reference_timestamp: nowIso,
+        stock_reference_at: nowIso,
+        updated_at: nowIso,
       })
       .eq('id', medId);
+    if (updMedErr) {
+      throw new Error(updMedErr.message || 'No se pudo actualizar el stock del medicamento.');
+    }
     medRow.stock_base = nextStockBase;
-    medRow.reference_timestamp = nowIso;
+    medRow.stock_reference_at = nowIso;
   }
 
   return { medRow: medRow as Record<string, unknown>, boxes };
@@ -547,28 +581,39 @@ async function handleDirectSupabaseRequest(
     userEmail.split('@')[0] ||
     'Usuario';
 
-  // GET /api/me
-  if (path === '/api/me' && method === 'GET') {
-    const userProfile: UserProfile = {
-      id: 1,
-      uid,
-      email: userEmail,
-      displayName: userName,
-      photoUrl: (authUser.user_metadata?.avatar_url as string | undefined) || null,
-    };
+  try {
+    // GET /api/me
+    if (path === '/api/me' && method === 'GET') {
+      const userProfile: UserProfile = {
+        id: 1,
+        uid,
+        email: userEmail,
+        displayName: userName,
+        photoUrl: (authUser.user_metadata?.avatar_url as string | undefined) || null,
+      };
 
-    const { data: myMemberships } = await supabase
-      .from('family_members')
-      .select('*')
-      .eq('user_id', uid);
+      const { data: myMemberships, error: memErr } = await supabase
+        .from('family_members')
+        .select('*')
+        .eq('user_id', uid);
 
-    const groupIds = (myMemberships ?? []).map((m) => String(m.family_group_id));
-    if (groupIds.length === 0) {
-      return jsonResponse({ user: userProfile, groups: [] });
-    }
+      if (memErr) {
+        return jsonResponse(
+          { error: memErr.message || 'No se pudieron cargar tus grupos familiares.' },
+          500,
+        );
+      }
 
-    const [{ data: groupRows }, { data: allMemberRows }, { data: allPatientRows }] =
-      await Promise.all([
+      const groupIds = (myMemberships ?? []).map((m) => String(m.family_group_id));
+      if (groupIds.length === 0) {
+        return jsonResponse({ user: userProfile, groups: [] });
+      }
+
+      const [
+        { data: groupRows, error: grpErr },
+        { data: allMemberRows, error: allMemErr },
+        { data: allPatientRows, error: patErr },
+      ] = await Promise.all([
         supabase
           .from('family_groups')
           .select('*')
@@ -578,11 +623,182 @@ async function handleDirectSupabaseRequest(
         supabase.from('patients').select('id, family_group_id').in('family_group_id', groupIds),
       ]);
 
-    const groups: FamilyGroupSummary[] = (groupRows ?? []).map((g) => {
-      const gid = String(g.id);
-      const members: FamilyMember[] = (allMemberRows ?? [])
-        .filter((m) => String(m.family_group_id) === gid)
-        .map((m) => {
+      if (grpErr || allMemErr || patErr) {
+        return jsonResponse(
+          {
+            error:
+              grpErr?.message ||
+              allMemErr?.message ||
+              patErr?.message ||
+              'No se pudieron sincronizar tus familias.',
+          },
+          500,
+        );
+      }
+
+      const groups: FamilyGroupSummary[] = (groupRows ?? []).map((g) => {
+        const gid = String(g.id);
+        const members: FamilyMember[] = (allMemberRows ?? [])
+          .filter((m) => String(m.family_group_id) === gid)
+          .map((m) => {
+            const mid = String(m.user_id);
+            return {
+              id: String(m.id),
+              userId: mid,
+              role: String(m.role || 'admin'),
+              joinedAt: String(m.joined_at || new Date().toISOString()),
+              email: mid === uid ? userEmail : `ID ${mid.slice(0, 8)}`,
+              displayName: mid === uid ? userName : 'Miembro familiar',
+              photoUrl: null,
+            };
+          });
+        const patientCount = (allPatientRows ?? []).filter(
+          (p) => String(p.family_group_id) === gid,
+        ).length;
+        return {
+          id: gid,
+          name: String(g.name || ''),
+          inviteCode: String(g.invite_code || ''),
+          createdBy: String(g.created_by || ''),
+          createdAt: String(g.created_at || new Date().toISOString()),
+          role: 'admin',
+          members,
+          patientCount,
+        };
+      });
+
+      return jsonResponse({ user: userProfile, groups });
+    }
+
+    // POST /api/groups
+    if (path === '/api/groups' && method === 'POST') {
+      const name = String(bodyObj.name || '').trim();
+      if (!name) {
+        return jsonResponse({ error: 'El nombre del grupo es obligatorio.' }, 400);
+      }
+      const inviteCode = generateInviteCode();
+      const { data: grp, error: grpErr } = await supabase
+        .from('family_groups')
+        .insert({
+          name,
+          invite_code: inviteCode,
+          created_by: uid,
+        })
+        .select('*')
+        .single();
+      if (grpErr || !grp) {
+        return jsonResponse({ error: grpErr?.message || 'No se pudo crear el grupo.' }, 500);
+      }
+      const { error: memberErr } = await supabase.from('family_members').insert({
+        family_group_id: grp.id,
+        user_id: uid,
+        role: 'admin',
+      });
+      if (memberErr) {
+        await supabase.from('family_groups').delete().eq('id', grp.id);
+        return jsonResponse(
+          { error: memberErr.message || 'No se pudo asociar tu usuario al grupo familiar.' },
+          500,
+        );
+      }
+      return jsonResponse(
+        {
+          group: {
+            id: String(grp.id),
+            name: String(grp.name || ''),
+            inviteCode: String(grp.invite_code || ''),
+            createdBy: String(grp.created_by || ''),
+            createdAt: String(grp.created_at || new Date().toISOString()),
+          },
+        },
+        201,
+      );
+    }
+
+    // GET / PATCH / DELETE /api/groups/:groupId
+    const groupMatch = /^\/api\/groups\/([^/]+)$/.exec(path);
+    if (groupMatch) {
+      const groupId = groupMatch[1];
+      if (method === 'GET') {
+        const [
+          { data: grp, error: grpErr },
+          { data: memberRows, error: memErr },
+          { data: patientRows, error: patErr },
+        ] = await Promise.all([
+          supabase.from('family_groups').select('*').eq('id', groupId).maybeSingle(),
+          supabase.from('family_members').select('*').eq('family_group_id', groupId),
+          supabase
+            .from('patients')
+            .select('*')
+            .eq('family_group_id', groupId)
+            .order('created_at', { ascending: true }),
+        ]);
+        if (grpErr || memErr || patErr) {
+          return jsonResponse(
+            {
+              error:
+                grpErr?.message ||
+                memErr?.message ||
+                patErr?.message ||
+                'Error al cargar el grupo familiar.',
+            },
+            500,
+          );
+        }
+        if (!grp) return jsonResponse({ error: 'Grupo no encontrado.' }, 404);
+
+        const patientsList = (patientRows ?? []).map((p) =>
+          mapSupabasePatient(p as Record<string, unknown>),
+        );
+        const patientIds = patientsList.map((p) => p.id);
+
+        let medicationsList: Medication[] = [];
+        if (patientIds.length > 0) {
+          const { data: medRows, error: medErr } = await supabase
+            .from('medications')
+            .select('*')
+            .in('patient_id', patientIds)
+            .order('created_at', { ascending: true });
+          if (medErr) {
+            return jsonResponse(
+              { error: medErr.message || 'Error al cargar los medicamentos.' },
+              500,
+            );
+          }
+
+          const medIds = (medRows ?? []).map((m) => String(m.id));
+          let boxRows: Record<string, unknown>[] = [];
+          if (medIds.length > 0) {
+            const { data: fetchedBoxes, error: boxErr } = await supabase
+              .from('medication_boxes')
+              .select('*')
+              .in('medication_id', medIds);
+            if (boxErr) {
+              return jsonResponse(
+                { error: boxErr.message || 'Error al cargar las cajas de medicación.' },
+                500,
+              );
+            }
+            boxRows = (fetchedBoxes ?? []) as Record<string, unknown>[];
+          }
+
+          const boxesByMed = new Map<string, MedicationBox[]>();
+          for (const b of boxRows) {
+            const mapped = mapSupabaseBox(b);
+            const list = boxesByMed.get(mapped.medicationId) ?? [];
+            list.push(mapped);
+            boxesByMed.set(mapped.medicationId, list);
+          }
+
+          medicationsList = (medRows ?? []).map((m) =>
+            mapSupabaseMedication(
+              m as Record<string, unknown>,
+              boxesByMed.get(String(m.id)) ?? [],
+            ),
+          );
+        }
+
+        const members: FamilyMember[] = (memberRows ?? []).map((m) => {
           const mid = String(m.user_id);
           return {
             id: String(m.id),
@@ -594,123 +810,69 @@ async function handleDirectSupabaseRequest(
             photoUrl: null,
           };
         });
-      const patientCount = (allPatientRows ?? []).filter(
-        (p) => String(p.family_group_id) === gid,
-      ).length;
-      return {
-        id: gid,
-        name: String(g.name || ''),
-        inviteCode: String(g.invite_code || ''),
-        createdBy: String(g.created_by || ''),
-        createdAt: String(g.created_at || new Date().toISOString()),
-        role: 'admin',
-        members,
-        patientCount,
-      };
-    });
 
-    return jsonResponse({ user: userProfile, groups });
-  }
-
-  // POST /api/groups
-  if (path === '/api/groups' && method === 'POST') {
-    const name = String(bodyObj.name || '').trim();
-    const inviteCode = generateInviteCode();
-    const { data: grp, error: grpErr } = await supabase
-      .from('family_groups')
-      .insert({
-        name,
-        invite_code: inviteCode,
-        created_by: uid,
-      })
-      .select('*')
-      .single();
-    if (grpErr || !grp) {
-      return jsonResponse({ error: grpErr?.message || 'No se pudo crear el grupo.' }, 500);
-    }
-    await supabase.from('family_members').insert({
-      family_group_id: grp.id,
-      user_id: uid,
-      role: 'admin',
-    });
-    return jsonResponse(
-      {
-        group: {
-          id: grp.id,
-          name: grp.name,
-          inviteCode: grp.invite_code,
-          createdBy: grp.created_by,
-          createdAt: grp.created_at,
-        },
-      },
-      201,
-    );
-  }
-
-  // GET / PATCH / DELETE /api/groups/:groupId
-  const groupMatch = /^\/api\/groups\/([^/]+)$/.exec(path);
-  if (groupMatch) {
-    const groupId = groupMatch[1];
-    if (method === 'GET') {
-      const [{ data: grp }, { data: memberRows }, { data: patientRows }] = await Promise.all([
-        supabase.from('family_groups').select('*').eq('id', groupId).maybeSingle(),
-        supabase.from('family_members').select('*').eq('family_group_id', groupId),
-        supabase
-          .from('patients')
-          .select('*')
-          .eq('family_group_id', groupId)
-          .order('created_at', { ascending: true }),
-      ]);
-      if (!grp) return jsonResponse({ error: 'Grupo no encontrado.' }, 404);
-
-      const patientsList = (patientRows ?? []).map((p) =>
-        mapSupabasePatient(p as Record<string, unknown>),
-      );
-      const patientIds = patientsList.map((p) => p.id);
-
-      let medicationsList: Medication[] = [];
-      if (patientIds.length > 0) {
-        const { data: medRows } = await supabase
-          .from('medications')
-          .select('*')
-          .in('patient_id', patientIds)
-          .order('created_at', { ascending: true });
-        const medIds = (medRows ?? []).map((m) => String(m.id));
-        const { data: boxRows } =
-          medIds.length > 0
-            ? await supabase.from('medication_boxes').select('*').in('medication_id', medIds)
-            : { data: [] };
-
-        const boxesByMed = new Map<string, MedicationBox[]>();
-        for (const b of boxRows ?? []) {
-          const mapped = mapSupabaseBox(b as Record<string, unknown>);
-          const list = boxesByMed.get(mapped.medicationId) ?? [];
-          list.push(mapped);
-          boxesByMed.set(mapped.medicationId, list);
-        }
-
-        medicationsList = (medRows ?? []).map((m) =>
-          mapSupabaseMedication(
-            m as Record<string, unknown>,
-            boxesByMed.get(String(m.id)) ?? [],
-          ),
-        );
+        const fullState: GroupFullState = {
+          group: {
+            id: String(grp.id),
+            name: String(grp.name || ''),
+            inviteCode: String(grp.invite_code || ''),
+            createdBy: String(grp.created_by || ''),
+            createdAt: String(grp.created_at || new Date().toISOString()),
+          },
+          members,
+          patients: patientsList,
+          medications: medicationsList,
+        };
+        return jsonResponse(fullState);
       }
 
-      const members: FamilyMember[] = (memberRows ?? []).map((m) => {
-        const mid = String(m.user_id);
-        return {
-          id: String(m.id),
-          userId: mid,
-          role: String(m.role || 'admin'),
-          joinedAt: String(m.joined_at || new Date().toISOString()),
-          email: mid === uid ? userEmail : `ID ${mid.slice(0, 8)}`,
-          displayName: mid === uid ? userName : 'Miembro familiar',
-          photoUrl: null,
-        };
-      });
+      if (method === 'PATCH') {
+        const name = String(bodyObj.name || '').trim();
+        if (!name) return jsonResponse({ error: 'El nombre es obligatorio.' }, 400);
+        const { data: grp, error } = await supabase
+          .from('family_groups')
+          .update({ name })
+          .eq('id', groupId)
+          .select('*')
+          .single();
+        if (error || !grp) {
+          return jsonResponse({ error: error?.message || 'No se pudo renombrar.' }, 500);
+        }
+        return jsonResponse({
+          group: {
+            id: String(grp.id),
+            name: String(grp.name || ''),
+            inviteCode: String(grp.invite_code || ''),
+            createdBy: String(grp.created_by || ''),
+            createdAt: String(grp.created_at || new Date().toISOString()),
+          },
+        });
+      }
 
-      const fullState: GroupFullState = {
+      if (method === 'DELETE') {
+        const { error } = await supabase.from('family_groups').delete().eq('id', groupId);
+        if (error) {
+          return jsonResponse({ error: error.message || 'No se pudo eliminar la familia.' }, 500);
+        }
+        return jsonResponse({ ok: true });
+      }
+    }
+
+    // POST /api/groups/:groupId/regenerate-invite
+    const regenMatch = /^\/api\/groups\/([^/]+)\/regenerate-invite$/.exec(path);
+    if (regenMatch && method === 'POST') {
+      const groupId = regenMatch[1];
+      const inviteCode = generateInviteCode();
+      const { data: grp, error } = await supabase
+        .from('family_groups')
+        .update({ invite_code: inviteCode })
+        .eq('id', groupId)
+        .select('*')
+        .single();
+      if (error || !grp) {
+        return jsonResponse({ error: error?.message || 'No se pudo renovar el código.' }, 500);
+      }
+      return jsonResponse({
         group: {
           id: String(grp.id),
           name: String(grp.name || ''),
@@ -718,410 +880,538 @@ async function handleDirectSupabaseRequest(
           createdBy: String(grp.created_by || ''),
           createdAt: String(grp.created_at || new Date().toISOString()),
         },
-        members,
-        patients: patientsList,
-        medications: medicationsList,
-      };
-      return jsonResponse(fullState);
+      });
     }
 
-    if (method === 'PATCH') {
-      const name = String(bodyObj.name || '').trim();
-      const { data: grp, error } = await supabase
-        .from('family_groups')
-        .update({ name })
-        .eq('id', groupId)
-        .select('*')
-        .single();
-      if (error || !grp) return jsonResponse({ error: 'No se pudo renombrar.' }, 500);
-      return jsonResponse({ group: grp });
-    }
-
-    if (method === 'DELETE') {
-      const { error } = await supabase.from('family_groups').delete().eq('id', groupId);
-      if (error) return jsonResponse({ error: 'No se pudo eliminar la familia.' }, 500);
+    // POST /api/groups/:groupId/leave
+    const leaveMatch = /^\/api\/groups\/([^/]+)\/leave$/.exec(path);
+    if (leaveMatch && method === 'POST') {
+      const groupId = leaveMatch[1];
+      const { error } = await supabase
+        .from('family_members')
+        .delete()
+        .eq('family_group_id', groupId)
+        .eq('user_id', uid);
+      if (error) {
+        return jsonResponse({ error: error.message || 'No se pudo abandonar el grupo.' }, 500);
+      }
       return jsonResponse({ ok: true });
     }
-  }
 
-  // POST /api/groups/:groupId/regenerate-invite
-  const regenMatch = /^\/api\/groups\/([^/]+)\/regenerate-invite$/.exec(path);
-  if (regenMatch && method === 'POST') {
-    const groupId = regenMatch[1];
-    const inviteCode = generateInviteCode();
-    const { data: grp, error } = await supabase
-      .from('family_groups')
-      .update({ invite_code: inviteCode })
-      .eq('id', groupId)
-      .select('*')
-      .single();
-    if (error || !grp) return jsonResponse({ error: 'No se pudo renovar el código.' }, 500);
-    return jsonResponse({ group: grp });
-  }
+    // POST /api/invites/:code/accept
+    const acceptMatch = /^\/api\/invites\/([^/]+)\/accept$/.exec(path);
+    if (acceptMatch && method === 'POST') {
+      const code = decodeURIComponent(acceptMatch[1]).toUpperCase();
+      const { data: grp, error: grpErr } = await supabase
+        .from('family_groups')
+        .select('*')
+        .eq('invite_code', code)
+        .maybeSingle();
+      if (grpErr) {
+        return jsonResponse({ error: grpErr.message || 'No se pudo comprobar la invitación.' }, 500);
+      }
+      if (!grp) return jsonResponse({ error: 'Código de invitación no válido.' }, 404);
+      const { error: upsertErr } = await supabase.from('family_members').upsert(
+        {
+          family_group_id: grp.id,
+          user_id: uid,
+          role: 'admin',
+        },
+        { onConflict: 'family_group_id,user_id' },
+      );
+      if (upsertErr) {
+        return jsonResponse({ error: upsertErr.message || 'No se pudo unir al grupo.' }, 500);
+      }
+      return jsonResponse({
+        group: {
+          id: String(grp.id),
+          name: String(grp.name || ''),
+          inviteCode: String(grp.invite_code || ''),
+        },
+      });
+    }
 
-  // POST /api/groups/:groupId/leave
-  const leaveMatch = /^\/api\/groups\/([^/]+)\/leave$/.exec(path);
-  if (leaveMatch && method === 'POST') {
-    const groupId = leaveMatch[1];
-    await supabase
-      .from('family_members')
-      .delete()
-      .eq('family_group_id', groupId)
-      .eq('user_id', uid);
-    return jsonResponse({ ok: true });
-  }
-
-  // POST /api/invites/:code/accept
-  const acceptMatch = /^\/api\/invites\/([^/]+)\/accept$/.exec(path);
-  if (acceptMatch && method === 'POST') {
-    const code = decodeURIComponent(acceptMatch[1]).toUpperCase();
-    const { data: grp } = await supabase
-      .from('family_groups')
-      .select('*')
-      .eq('invite_code', code)
-      .maybeSingle();
-    if (!grp) return jsonResponse({ error: 'Código de invitación no válido.' }, 404);
-    await supabase.from('family_members').upsert(
-      {
-        family_group_id: grp.id,
-        user_id: uid,
-        role: 'admin',
-      },
-      { onConflict: 'family_group_id,user_id' },
-    );
-    return jsonResponse({
-      group: { id: grp.id, name: grp.name, inviteCode: grp.invite_code },
-    });
-  }
-
-  // POST /api/groups/:groupId/patients
-  const createPatientMatch = /^\/api\/groups\/([^/]+)\/patients$/.exec(path);
-  if (createPatientMatch && method === 'POST') {
-    const groupId = createPatientMatch[1];
-    const { data: pat, error } = await supabase
-      .from('patients')
-      .insert({
-        family_group_id: groupId,
-        name: String(bodyObj.name || '').trim(),
-        birth_date: bodyObj.birthDate ? String(bodyObj.birthDate) : null,
-        cip_code: bodyObj.cipCode ? String(bodyObj.cipCode) : null,
-        notes: bodyObj.notes ? String(bodyObj.notes) : null,
-      })
-      .select('*')
-      .single();
-    if (error || !pat) return jsonResponse({ error: 'No se pudo crear el paciente.' }, 500);
-    return jsonResponse({ patient: mapSupabasePatient(pat as Record<string, unknown>) }, 201);
-  }
-
-  // PATCH / DELETE /api/patients/:patientId
-  const patientMatch = /^\/api\/patients\/([^/]+)$/.exec(path);
-  if (patientMatch) {
-    const patientId = patientMatch[1];
-    if (method === 'PATCH') {
+    // POST /api/groups/:groupId/patients
+    const createPatientMatch = /^\/api\/groups\/([^/]+)\/patients$/.exec(path);
+    if (createPatientMatch && method === 'POST') {
+      const groupId = createPatientMatch[1];
       const { data: pat, error } = await supabase
         .from('patients')
-        .update({
+        .insert({
+          family_group_id: groupId,
           name: String(bodyObj.name || '').trim(),
-          birth_date: bodyObj.birthDate ? String(bodyObj.birthDate) : null,
-          cip_code: bodyObj.cipCode ? String(bodyObj.cipCode) : null,
-          notes: bodyObj.notes ? String(bodyObj.notes) : null,
+          birth_date: normalizeIsoDate(bodyObj.birthDate),
+          health_card_cip: bodyObj.cipCode
+            ? String(bodyObj.cipCode).trim().toUpperCase()
+            : null,
         })
-        .eq('id', patientId)
         .select('*')
         .single();
-      if (error || !pat) return jsonResponse({ error: 'No se pudo actualizar paciente.' }, 500);
-      return jsonResponse({ patient: mapSupabasePatient(pat as Record<string, unknown>) });
+      if (error || !pat) {
+        return jsonResponse({ error: error?.message || 'No se pudo crear el paciente.' }, 500);
+      }
+      return jsonResponse({ patient: mapSupabasePatient(pat as Record<string, unknown>) }, 201);
     }
-    if (method === 'DELETE') {
-      await supabase.from('patients').delete().eq('id', patientId);
-      return jsonResponse({ ok: true });
-    }
-  }
 
-  // GET / DELETE /api/patients/:patientId/health-card
-  const patientHcMatch = /^\/api\/patients\/([^/]+)\/health-card$/.exec(path);
-  if (patientHcMatch) {
-    if (method === 'GET') {
-      const { data: pat } = await supabase
-        .from('patients')
-        .select('health_card_url')
-        .eq('id', patientHcMatch[1])
-        .maybeSingle();
-      if (!pat?.health_card_url) {
+    // PATCH / DELETE /api/patients/:patientId
+    const patientMatch = /^\/api\/patients\/([^/]+)$/.exec(path);
+    if (patientMatch) {
+      const patientId = patientMatch[1];
+      if (method === 'PATCH') {
+        const { data: pat, error } = await supabase
+          .from('patients')
+          .update({
+            name: String(bodyObj.name || '').trim(),
+            birth_date: normalizeIsoDate(bodyObj.birthDate),
+            health_card_cip: bodyObj.cipCode
+              ? String(bodyObj.cipCode).trim().toUpperCase()
+              : null,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', patientId)
+          .select('*')
+          .single();
+        if (error || !pat) {
+          return jsonResponse({ error: error?.message || 'No se pudo actualizar paciente.' }, 500);
+        }
+        return jsonResponse({ patient: mapSupabasePatient(pat as Record<string, unknown>) });
+      }
+      if (method === 'DELETE') {
+        const { error } = await supabase.from('patients').delete().eq('id', patientId);
+        if (error) {
+          return jsonResponse({ error: error.message || 'No se pudo eliminar el paciente.' }, 500);
+        }
+        return jsonResponse({ ok: true });
+      }
+    }
+
+    // GET / DELETE /api/patients/:patientId/health-card (stateless: card images are not persisted)
+    const patientHcMatch = /^\/api\/patients\/([^/]+)\/health-card$/.exec(path);
+    if (patientHcMatch) {
+      if (method === 'GET') {
         return jsonResponse({ error: 'Tarjeta sanitaria no disponible.' }, 404);
       }
-      return fetch(String(pat.health_card_url));
+      if (method === 'DELETE') {
+        return jsonResponse({ ok: true });
+      }
     }
-    if (method === 'DELETE') {
-      await supabase
+
+    // POST /api/patients/:patientId/medications
+    const createMedMatch = /^\/api\/patients\/([^/]+)\/medications$/.exec(path);
+    if (createMedMatch && method === 'POST') {
+      const patientId = createMedMatch[1];
+      const { data: patientRow, error: patLookupErr } = await supabase
         .from('patients')
-        .update({ health_card_url: null })
-        .eq('id', patientHcMatch[1]);
-      return jsonResponse({ ok: true });
-    }
-  }
+        .select('id, family_group_id')
+        .eq('id', patientId)
+        .maybeSingle();
+      if (patLookupErr || !patientRow) {
+        return jsonResponse(
+          { error: patLookupErr?.message || 'Paciente no encontrado.' },
+          patLookupErr ? 500 : 404,
+        );
+      }
 
-  // POST /api/patients/:patientId/medications
-  const createMedMatch = /^\/api\/patients\/([^/]+)\/medications$/.exec(path);
-  if (createMedMatch && method === 'POST') {
-    const patientId = createMedMatch[1];
-    const initialBox = bodyObj.initialBox as
-      | { batchCode?: string; expiryDate?: string; initialUnits?: number }
-      | undefined;
-    const initialStock = initialBox ? Number(initialBox.initialUnits) || 0 : 0;
+      const initialBox = bodyObj.initialBox as
+        | { batchCode?: string; expiryDate?: string; initialUnits?: number }
+        | undefined;
+      const initialExpiryIso = initialBox ? normalizeIsoDate(initialBox.expiryDate) : null;
+      const hasInitialBox = Boolean(
+        initialBox && initialExpiryIso && (Number(initialBox.initialUnits) || 0) > 0,
+      );
+      const initialStock = hasInitialBox ? Number(initialBox!.initialUnits) || 0 : 0;
+      const schedule = Array.isArray(bodyObj.scheduleTimes)
+        ? (bodyObj.scheduleTimes as ScheduleTime[])
+        : [];
+      const minStockUnits = resolveMinStockUnits(
+        bodyObj.minStock ?? 10,
+        bodyObj.minStockType,
+        schedule,
+      );
+      const nowIso = new Date().toISOString();
 
-    const { data: medRow, error } = await supabase
-      .from('medications')
-      .insert({
-        patient_id: patientId,
-        cn_code: bodyObj.cnCode ? String(bodyObj.cnCode) : null,
-        name: String(bodyObj.name || '').trim(),
-        active_ingredient: bodyObj.activeIngredient ? String(bodyObj.activeIngredient) : null,
-        dose_per_unit: bodyObj.dosePerUnit ? String(bodyObj.dosePerUnit) : null,
-        indication: bodyObj.indication ? String(bodyObj.indication) : null,
-        discount_mode: bodyObj.discountMode === 'manual' ? 'manual' : 'auto',
-        schedule_times: Array.isArray(bodyObj.scheduleTimes) ? bodyObj.scheduleTimes : [],
-        min_stock: Number(bodyObj.minStock) || 10,
-        min_stock_type: bodyObj.minStockType === 'days' ? 'days' : 'units',
-        stock_base: initialStock,
-        reference_timestamp: new Date().toISOString(),
-        units_per_box: Number(bodyObj.unitsPerBox) || 30,
-      })
-      .select('*')
-      .single();
-
-    if (error || !medRow) {
-      return jsonResponse({ error: 'No se pudo crear el medicamento.' }, 500);
-    }
-
-    const boxes: MedicationBox[] = [];
-    if (initialBox && initialBox.expiryDate && initialStock > 0) {
-      const { data: bRow } = await supabase
-        .from('medication_boxes')
+      const { data: medRow, error } = await supabase
+        .from('medications')
         .insert({
-          medication_id: medRow.id,
-          batch_code: String(initialBox.batchCode || 'LOTE-1'),
-          expiry_date: String(initialBox.expiryDate),
-          initial_units: initialStock,
-          remaining_units: initialStock,
+          family_group_id: patientRow.family_group_id,
+          patient_id: patientId,
+          national_code: bodyObj.cnCode ? String(bodyObj.cnCode) : null,
+          name: String(bodyObj.name || '').trim(),
+          active_ingredients: bodyObj.activeIngredient ? String(bodyObj.activeIngredient) : null,
+          dosage: bodyObj.dosePerUnit ? String(bodyObj.dosePerUnit) : null,
+          description: bodyObj.indication ? String(bodyObj.indication) : null,
+          deduction_mode: bodyObj.discountMode === 'manual' ? 'manual' : 'auto',
+          schedule,
+          min_stock: minStockUnits,
+          stock_base: initialStock,
+          stock_reference_at: nowIso,
+          units_per_box: Number(bodyObj.unitsPerBox) || 30,
         })
         .select('*')
         .single();
-      if (bRow) boxes.push(mapSupabaseBox(bRow as Record<string, unknown>));
+
+      if (error || !medRow) {
+        return jsonResponse({ error: error?.message || 'No se pudo crear el medicamento.' }, 500);
+      }
+
+      const boxes: MedicationBox[] = [];
+      if (hasInitialBox && initialBox && initialExpiryIso) {
+        const { data: bRow, error: bErr } = await supabase
+          .from('medication_boxes')
+          .insert({
+            family_group_id: patientRow.family_group_id,
+            medication_id: medRow.id,
+            barcode: String(initialBox.batchCode || 'LOTE-1').trim(),
+            expiry_date: initialExpiryIso,
+            initial_units: initialStock,
+            remaining_units: initialStock,
+          })
+          .select('*')
+          .single();
+        if (bErr) {
+          await supabase.from('medications').update({ stock_base: 0 }).eq('id', medRow.id);
+          return jsonResponse(
+            {
+              error:
+                bErr.message ||
+                'Se creó el medicamento pero no se pudo registrar la caja inicial.',
+            },
+            500,
+          );
+        }
+        if (bRow) boxes.push(mapSupabaseBox(bRow as Record<string, unknown>));
+      }
+
+      return jsonResponse(
+        { medication: mapSupabaseMedication(medRow as Record<string, unknown>, boxes) },
+        201,
+      );
     }
 
-    return jsonResponse(
-      { medication: mapSupabaseMedication(medRow as Record<string, unknown>, boxes) },
-      201,
-    );
-  }
+    // POST /api/patients/:patientId/medications/batch
+    const batchMedMatch = /^\/api\/patients\/([^/]+)\/medications\/batch$/.exec(path);
+    if (batchMedMatch && method === 'POST') {
+      const patientId = batchMedMatch[1];
+      const { data: patientRow, error: patLookupErr } = await supabase
+        .from('patients')
+        .select('id, family_group_id')
+        .eq('id', patientId)
+        .maybeSingle();
+      if (patLookupErr || !patientRow) {
+        return jsonResponse(
+          { error: patLookupErr?.message || 'Paciente no encontrado.' },
+          patLookupErr ? 500 : 404,
+        );
+      }
 
-  // POST /api/patients/:patientId/medications/batch
-  const batchMedMatch = /^\/api\/patients\/([^/]+)\/medications\/batch$/.exec(path);
-  if (batchMedMatch && method === 'POST') {
-    const patientId = batchMedMatch[1];
-    const items = Array.isArray(bodyObj.medications) ? bodyObj.medications : [];
-    const rowsToInsert = items.map((item: Record<string, unknown>) => ({
-      patient_id: patientId,
-      cn_code: item.cnCode ? String(item.cnCode) : null,
-      name: String(item.name || '').trim(),
-      active_ingredient: item.activeIngredient ? String(item.activeIngredient) : null,
-      dose_per_unit: item.dosePerUnit ? String(item.dosePerUnit) : null,
-      indication: item.indication ? String(item.indication) : null,
-      discount_mode: item.discountMode === 'manual' ? 'manual' : 'auto',
-      schedule_times: Array.isArray(item.scheduleTimes) ? item.scheduleTimes : [],
-      min_stock: Number(item.minStock) || 10,
-      min_stock_type: 'units',
-      stock_base: 0,
-      reference_timestamp: new Date().toISOString(),
-      units_per_box: Number(item.unitsPerBox) || 30,
-    }));
+      const items = Array.isArray(bodyObj.medications) ? bodyObj.medications : [];
+      const nowIso = new Date().toISOString();
+      const rowsToInsert = items.map((item: Record<string, unknown>) => ({
+        family_group_id: patientRow.family_group_id,
+        patient_id: patientId,
+        national_code: item.cnCode ? String(item.cnCode) : null,
+        name: String(item.name || '').trim(),
+        active_ingredients: item.activeIngredient ? String(item.activeIngredient) : null,
+        dosage: item.dosePerUnit ? String(item.dosePerUnit) : null,
+        description: item.indication ? String(item.indication) : null,
+        deduction_mode: item.discountMode === 'manual' ? 'manual' : 'auto',
+        schedule: Array.isArray(item.scheduleTimes) ? item.scheduleTimes : [],
+        min_stock: Number(item.minStock) || 10,
+        stock_base: 0,
+        stock_reference_at: nowIso,
+        units_per_box: Number(item.unitsPerBox) || 30,
+      }));
 
-    const { data: inserted, error } = await supabase
-      .from('medications')
-      .insert(rowsToInsert)
-      .select('*');
-    if (error) return jsonResponse({ error: 'No se pudo guardar el PTU.' }, 500);
-    return jsonResponse({ medications: inserted ?? [] }, 201);
-  }
+      const { data: inserted, error } = await supabase
+        .from('medications')
+        .insert(rowsToInsert)
+        .select('*');
+      if (error) {
+        return jsonResponse({ error: error.message || 'No se pudo guardar el PTU.' }, 500);
+      }
+      const mappedMeds = (inserted ?? []).map((row) =>
+        mapSupabaseMedication(row as Record<string, unknown>, []),
+      );
+      return jsonResponse({ medications: mappedMeds }, 201);
+    }
 
-  // PATCH / DELETE /api/medications/:medicationId
-  const medMatch = /^\/api\/medications\/([^/]+)$/.exec(path);
-  if (medMatch) {
-    const medId = medMatch[1];
-    if (method === 'PATCH') {
-      const { medRow, boxes } = await consolidateMedicationInSupabase(medId);
-      let nextStockBase = Number(medRow.stock_base) || 0;
+    // PATCH / DELETE /api/medications/:medicationId
+    const medMatch = /^\/api\/medications\/([^/]+)$/.exec(path);
+    if (medMatch) {
+      const medId = medMatch[1];
+      if (method === 'PATCH') {
+        const { medRow, boxes } = await consolidateMedicationInSupabase(medId);
+        let nextStockBase = Number(medRow.stock_base) || 0;
 
-      if (bodyObj.adjustedStock !== undefined && bodyObj.adjustedStock !== null) {
-        const targetStock = Math.max(0, roundUnits(Number(bodyObj.adjustedStock) || 0));
-        const diff = roundUnits(targetStock - nextStockBase);
-        nextStockBase = targetStock;
+        if (bodyObj.adjustedStock !== undefined && bodyObj.adjustedStock !== null) {
+          const targetStock = Math.max(0, roundUnits(Number(bodyObj.adjustedStock) || 0));
+          const diff = roundUnits(targetStock - nextStockBase);
+          nextStockBase = targetStock;
 
-        if (diff < 0 && boxes.length > 0) {
-          let toRemove = Math.abs(diff);
-          for (const b of boxes) {
-            if (toRemove <= 0) break;
-            if (b.remainingUnits > 0) {
-              const take = Math.min(b.remainingUnits, toRemove);
-              const nextRem = roundUnits(b.remainingUnits - take);
-              toRemove = roundUnits(toRemove - take);
-              await supabase
-                .from('medication_boxes')
-                .update({ remaining_units: nextRem })
-                .eq('id', b.id);
+          if (diff < 0 && boxes.length > 0) {
+            let toRemove = Math.abs(diff);
+            for (const b of boxes) {
+              if (toRemove <= 0) break;
+              if (b.remainingUnits > 0) {
+                const take = Math.min(b.remainingUnits, toRemove);
+                const nextRem = roundUnits(b.remainingUnits - take);
+                toRemove = roundUnits(toRemove - take);
+                b.remainingUnits = nextRem;
+                const { error: boxUpdErr } = await supabase
+                  .from('medication_boxes')
+                  .update({ remaining_units: nextRem })
+                  .eq('id', b.id);
+                if (boxUpdErr) {
+                  return jsonResponse(
+                    { error: boxUpdErr.message || 'No se pudo ajustar el stock de la caja.' },
+                    500,
+                  );
+                }
+              }
+            }
+          } else if (diff > 0 && boxes.length > 0) {
+            const lastBox = boxes[boxes.length - 1];
+            const nextRem = roundUnits(lastBox.remainingUnits + diff);
+            lastBox.remainingUnits = nextRem;
+            const { error: boxUpdErr } = await supabase
+              .from('medication_boxes')
+              .update({ remaining_units: nextRem })
+              .eq('id', lastBox.id);
+            if (boxUpdErr) {
+              return jsonResponse(
+                { error: boxUpdErr.message || 'No se pudo ajustar el stock de la caja.' },
+                500,
+              );
             }
           }
-        } else if (diff > 0 && boxes.length > 0) {
-          const lastBox = boxes[boxes.length - 1];
-          await supabase
+        }
+
+        const nextSchedule =
+          bodyObj.scheduleTimes !== undefined
+            ? (bodyObj.scheduleTimes as ScheduleTime[])
+            : Array.isArray(medRow.schedule)
+              ? (medRow.schedule as ScheduleTime[])
+              : [];
+        const nextMinStock =
+          bodyObj.minStock !== undefined
+            ? resolveMinStockUnits(bodyObj.minStock, bodyObj.minStockType, nextSchedule)
+            : Number(medRow.min_stock) || 10;
+        const nowIso = new Date().toISOString();
+
+        const { data: updated, error } = await supabase
+          .from('medications')
+          .update({
+            national_code: bodyObj.cnCode !== undefined ? bodyObj.cnCode : medRow.national_code,
+            name: bodyObj.name !== undefined ? String(bodyObj.name).trim() : medRow.name,
+            active_ingredients:
+              bodyObj.activeIngredient !== undefined
+                ? bodyObj.activeIngredient
+                : medRow.active_ingredients,
+            dosage: bodyObj.dosePerUnit !== undefined ? bodyObj.dosePerUnit : medRow.dosage,
+            description:
+              bodyObj.indication !== undefined ? bodyObj.indication : medRow.description,
+            deduction_mode:
+              bodyObj.discountMode !== undefined ? bodyObj.discountMode : medRow.deduction_mode,
+            schedule: nextSchedule,
+            min_stock: nextMinStock,
+            units_per_box:
+              bodyObj.unitsPerBox !== undefined ? Number(bodyObj.unitsPerBox) : medRow.units_per_box,
+            stock_base: nextStockBase,
+            stock_reference_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('id', medId)
+          .select('*')
+          .single();
+
+        if (error || !updated) {
+          return jsonResponse(
+            { error: error?.message || 'No se pudo actualizar el medicamento.' },
+            500,
+          );
+        }
+        return jsonResponse({
+          medication: mapSupabaseMedication(updated as Record<string, unknown>, boxes),
+        });
+      }
+
+      if (method === 'DELETE') {
+        const { error } = await supabase.from('medications').delete().eq('id', medId);
+        if (error) {
+          return jsonResponse(
+            { error: error.message || 'No se pudo eliminar el medicamento.' },
+            500,
+          );
+        }
+        return jsonResponse({ ok: true });
+      }
+    }
+
+    // POST /api/medications/:medicationId/dose
+    const doseMatch = /^\/api\/medications\/([^/]+)\/dose$/.exec(path);
+    if (doseMatch && method === 'POST') {
+      const medId = doseMatch[1];
+      const amount = Math.max(0.25, Number(bodyObj.amount) || 1);
+      const { medRow, boxes } = await consolidateMedicationInSupabase(medId);
+
+      let toDeduct = amount;
+      for (const b of boxes) {
+        if (toDeduct <= 0) break;
+        if (b.remainingUnits > 0) {
+          const take = Math.min(b.remainingUnits, toDeduct);
+          const nextRem = roundUnits(b.remainingUnits - take);
+          toDeduct = roundUnits(toDeduct - take);
+          b.remainingUnits = nextRem;
+          const { error: boxErr } = await supabase
             .from('medication_boxes')
-            .update({ remaining_units: roundUnits(lastBox.remainingUnits + diff) })
-            .eq('id', lastBox.id);
+            .update({ remaining_units: nextRem })
+            .eq('id', b.id);
+          if (boxErr) {
+            return jsonResponse(
+              { error: boxErr.message || 'No se pudo descontar de la caja.' },
+              500,
+            );
+          }
         }
       }
 
-      const { data: updated, error } = await supabase
+      const nextStockBase = Math.max(0, roundUnits((Number(medRow.stock_base) || 0) - amount));
+      const nowIso = new Date().toISOString();
+      const { data: updated, error: updErr } = await supabase
         .from('medications')
         .update({
-          cn_code: bodyObj.cnCode !== undefined ? bodyObj.cnCode : medRow.cn_code,
-          name: bodyObj.name !== undefined ? String(bodyObj.name).trim() : medRow.name,
-          active_ingredient:
-            bodyObj.activeIngredient !== undefined
-              ? bodyObj.activeIngredient
-              : medRow.active_ingredient,
-          dose_per_unit:
-            bodyObj.dosePerUnit !== undefined ? bodyObj.dosePerUnit : medRow.dose_per_unit,
-          indication: bodyObj.indication !== undefined ? bodyObj.indication : medRow.indication,
-          discount_mode:
-            bodyObj.discountMode !== undefined ? bodyObj.discountMode : medRow.discount_mode,
-          schedule_times:
-            bodyObj.scheduleTimes !== undefined ? bodyObj.scheduleTimes : medRow.schedule_times,
-          min_stock: bodyObj.minStock !== undefined ? Number(bodyObj.minStock) : medRow.min_stock,
-          min_stock_type:
-            bodyObj.minStockType !== undefined ? bodyObj.minStockType : medRow.min_stock_type,
-          units_per_box:
-            bodyObj.unitsPerBox !== undefined ? Number(bodyObj.unitsPerBox) : medRow.units_per_box,
           stock_base: nextStockBase,
-          reference_timestamp: new Date().toISOString(),
+          stock_reference_at: nowIso,
+          updated_at: nowIso,
         })
         .eq('id', medId)
         .select('*')
         .single();
 
-      if (error || !updated) {
-        return jsonResponse({ error: 'No se pudo actualizar el medicamento.' }, 500);
+      if (updErr || !updated) {
+        return jsonResponse(
+          { error: updErr?.message || 'No se pudo actualizar el stock del medicamento.' },
+          500,
+        );
       }
-      return jsonResponse({ medication: updated });
+
+      return jsonResponse({
+        medication: mapSupabaseMedication(updated as Record<string, unknown>, boxes),
+      });
     }
 
-    if (method === 'DELETE') {
-      await supabase.from('medications').delete().eq('id', medId);
-      return jsonResponse({ ok: true });
-    }
-  }
-
-  // POST /api/medications/:medicationId/dose
-  const doseMatch = /^\/api\/medications\/([^/]+)\/dose$/.exec(path);
-  if (doseMatch && method === 'POST') {
-    const medId = doseMatch[1];
-    const amount = Math.max(0.25, Number(bodyObj.amount) || 1);
-    const { medRow, boxes } = await consolidateMedicationInSupabase(medId);
-
-    let toDeduct = amount;
-    for (const b of boxes) {
-      if (toDeduct <= 0) break;
-      if (b.remainingUnits > 0) {
-        const take = Math.min(b.remainingUnits, toDeduct);
-        const nextRem = roundUnits(b.remainingUnits - take);
-        toDeduct = roundUnits(toDeduct - take);
-        await supabase
-          .from('medication_boxes')
-          .update({ remaining_units: nextRem })
-          .eq('id', b.id);
+    // POST /api/medications/:medicationId/boxes
+    const addBoxMatch = /^\/api\/medications\/([^/]+)\/boxes$/.exec(path);
+    if (addBoxMatch && method === 'POST') {
+      const medId = addBoxMatch[1];
+      const initialUnits = Math.max(0.5, Number(bodyObj.initialUnits) || 30);
+      const expiryIso = normalizeIsoDate(bodyObj.expiryDate);
+      if (!expiryIso) {
+        return jsonResponse(
+          { error: 'La fecha de caducidad debe tener formato AAAA-MM-DD.' },
+          400,
+        );
       }
-    }
-
-    const nextStockBase = Math.max(0, roundUnits((Number(medRow.stock_base) || 0) - amount));
-    const { data: updated } = await supabase
-      .from('medications')
-      .update({
-        stock_base: nextStockBase,
-        reference_timestamp: new Date().toISOString(),
-      })
-      .eq('id', medId)
-      .select('*')
-      .single();
-
-    return jsonResponse({ medication: updated });
-  }
-
-  // POST /api/medications/:medicationId/boxes
-  const addBoxMatch = /^\/api\/medications\/([^/]+)\/boxes$/.exec(path);
-  if (addBoxMatch && method === 'POST') {
-    const medId = addBoxMatch[1];
-    const initialUnits = Math.max(0.5, Number(bodyObj.initialUnits) || 30);
-    const { medRow } = await consolidateMedicationInSupabase(medId);
-
-    const { data: boxRow, error } = await supabase
-      .from('medication_boxes')
-      .insert({
-        medication_id: medId,
-        batch_code: String(bodyObj.batchCode || 'LOTE-1').trim(),
-        expiry_date: String(bodyObj.expiryDate || ''),
-        initial_units: initialUnits,
-        remaining_units: initialUnits,
-      })
-      .select('*')
-      .single();
-
-    if (error || !boxRow) return jsonResponse({ error: 'No se pudo añadir la caja.' }, 500);
-
-    const nextStockBase = roundUnits((Number(medRow.stock_base) || 0) + initialUnits);
-    await supabase
-      .from('medications')
-      .update({
-        stock_base: nextStockBase,
-        reference_timestamp: new Date().toISOString(),
-      })
-      .eq('id', medId);
-
-    return jsonResponse({ box: mapSupabaseBox(boxRow as Record<string, unknown>) }, 201);
-  }
-
-  // DELETE /api/boxes/:boxId
-  const delBoxMatch = /^\/api\/boxes\/([^/]+)$/.exec(path);
-  if (delBoxMatch && method === 'DELETE') {
-    const boxId = delBoxMatch[1];
-    const { data: boxRow } = await supabase
-      .from('medication_boxes')
-      .select('*')
-      .eq('id', boxId)
-      .maybeSingle();
-
-    if (boxRow) {
-      const medId = String(boxRow.medication_id);
       const { medRow } = await consolidateMedicationInSupabase(medId);
-      const { data: freshBox } = await supabase
+
+      const { data: boxRow, error } = await supabase
+        .from('medication_boxes')
+        .insert({
+          family_group_id: medRow.family_group_id,
+          medication_id: medId,
+          barcode: String(bodyObj.batchCode || 'LOTE-1').trim(),
+          expiry_date: expiryIso,
+          initial_units: initialUnits,
+          remaining_units: initialUnits,
+        })
+        .select('*')
+        .single();
+
+      if (error || !boxRow) {
+        return jsonResponse({ error: error?.message || 'No se pudo añadir la caja.' }, 500);
+      }
+
+      const nextStockBase = roundUnits((Number(medRow.stock_base) || 0) + initialUnits);
+      const nowIso = new Date().toISOString();
+      const { error: updErr } = await supabase
+        .from('medications')
+        .update({
+          stock_base: nextStockBase,
+          stock_reference_at: nowIso,
+          updated_at: nowIso,
+        })
+        .eq('id', medId);
+
+      if (updErr) {
+        return jsonResponse(
+          { error: updErr.message || 'Se añadió la caja pero no se actualizó el stock total.' },
+          500,
+        );
+      }
+
+      return jsonResponse({ box: mapSupabaseBox(boxRow as Record<string, unknown>) }, 201);
+    }
+
+    // DELETE /api/boxes/:boxId
+    const delBoxMatch = /^\/api\/boxes\/([^/]+)$/.exec(path);
+    if (delBoxMatch && method === 'DELETE') {
+      const boxId = delBoxMatch[1];
+      const { data: boxRow, error: fetchErr } = await supabase
         .from('medication_boxes')
         .select('*')
         .eq('id', boxId)
         .maybeSingle();
-      const rem = Number(freshBox?.remaining_units) || 0;
-      await supabase.from('medication_boxes').delete().eq('id', boxId);
-      const nextStockBase = Math.max(0, roundUnits((Number(medRow.stock_base) || 0) - rem));
-      await supabase
-        .from('medications')
-        .update({
-          stock_base: nextStockBase,
-          reference_timestamp: new Date().toISOString(),
-        })
-        .eq('id', medId);
-    }
-    return jsonResponse({ ok: true });
-  }
 
-  return null;
+      if (fetchErr) {
+        return jsonResponse({ error: fetchErr.message || 'No se pudo consultar la caja.' }, 500);
+      }
+
+      if (boxRow) {
+        const medId = String(boxRow.medication_id);
+        const { medRow } = await consolidateMedicationInSupabase(medId);
+        const { data: freshBox, error: freshErr } = await supabase
+          .from('medication_boxes')
+          .select('*')
+          .eq('id', boxId)
+          .maybeSingle();
+        if (freshErr) {
+          return jsonResponse(
+            { error: freshErr.message || 'No se pudo leer el saldo de la caja.' },
+            500,
+          );
+        }
+        const rem = Number(freshBox?.remaining_units) || 0;
+        const { error: delErr } = await supabase.from('medication_boxes').delete().eq('id', boxId);
+        if (delErr) {
+          return jsonResponse({ error: delErr.message || 'No se pudo eliminar la caja.' }, 500);
+        }
+        const nextStockBase = Math.max(0, roundUnits((Number(medRow.stock_base) || 0) - rem));
+        const nowIso = new Date().toISOString();
+        const { error: updErr } = await supabase
+          .from('medications')
+          .update({
+            stock_base: nextStockBase,
+            stock_reference_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('id', medId);
+        if (updErr) {
+          return jsonResponse(
+            { error: updErr.message || 'Se eliminó la caja pero no se actualizó el stock.' },
+            500,
+          );
+        }
+      }
+      return jsonResponse({ ok: true });
+    }
+
+    return null;
+  } catch (err) {
+    return jsonResponse(
+      { error: err instanceof Error ? err.message : 'Error al comunicarse con Supabase.' },
+      500,
+    );
+  }
 }
 
 export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
