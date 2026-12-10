@@ -1,4 +1,8 @@
-import { createClient, type User as SupabaseAuthUser } from '@supabase/supabase-js';
+import {
+  createClient,
+  type SupabaseClient,
+  type User as SupabaseAuthUser,
+} from '@supabase/supabase-js';
 import {
   calculateElapsedScheduledUnits,
   roundUnits,
@@ -15,20 +19,21 @@ import type {
   UserProfile,
 } from '../types/ptu';
 
-const envSupabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
-const envSupabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
+const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
-export const isExternalSupabase = Boolean(envSupabaseUrl && envSupabaseAnonKey);
+export const missingSupabaseEnvVars: string[] = [
+  ...(!supabaseUrl ? ['VITE_SUPABASE_URL'] : []),
+  ...(!supabaseAnonKey ? ['VITE_SUPABASE_ANON_KEY'] : []),
+];
 
-const resolvedSupabaseUrl =
-  envSupabaseUrl ||
-  (typeof window !== 'undefined'
-    ? `${window.location.origin}/supabase`
-    : 'http://localhost:3000/supabase');
+export const isSupabaseConfigured = missingSupabaseEnvVars.length === 0;
 
-const resolvedSupabaseAnonKey =
-  envSupabaseAnonKey ||
-  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIn0.mi-ptu-local-anon';
+if (!isSupabaseConfigured) {
+  console.error(
+    `[Supabase] Faltan variables de entorno obligatorias: ${missingSupabaseEnvVars.join(', ')}. Configura VITE_SUPABASE_URL y VITE_SUPABASE_ANON_KEY.`,
+  );
+}
 
 const memoryStorage = new Map<string, string>();
 
@@ -76,16 +81,18 @@ async function inProcessLock<R>(
   return next;
 }
 
-export const supabase = createClient(resolvedSupabaseUrl, resolvedSupabaseAnonKey, {
-  auth: {
-    persistSession: true,
-    autoRefreshToken: true,
-    detectSessionInUrl: true,
-    flowType: 'pkce',
-    storage: typeof window !== 'undefined' ? safeStorage : undefined,
-    lock: inProcessLock,
-  },
-});
+export const supabase: SupabaseClient | null = isSupabaseConfigured
+  ? createClient(supabaseUrl, supabaseAnonKey, {
+      auth: {
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: true,
+        flowType: 'pkce',
+        storage: typeof window !== 'undefined' ? safeStorage : undefined,
+        lock: inProcessLock,
+      },
+    })
+  : null;
 
 export type { SupabaseAuthUser };
 
@@ -96,6 +103,16 @@ export class AuthFriendlyError extends Error {
     this.name = 'AuthFriendlyError';
     this.code = code;
   }
+}
+
+function requireSupabase(): SupabaseClient {
+  if (!supabase) {
+    throw new AuthFriendlyError(
+      `Falta configurar las variables de entorno de Supabase: ${missingSupabaseEnvVars.join(', ')}.`,
+      'missing_env',
+    );
+  }
+  return supabase;
 }
 
 export function translateSupabaseAuthError(rawMessage: string): AuthFriendlyError {
@@ -148,7 +165,8 @@ export function translateSupabaseAuthError(rawMessage: string): AuthFriendlyErro
 }
 
 export async function signInWithEmail(email: string, password: string) {
-  const { data, error } = await supabase.auth.signInWithPassword({
+  const client = requireSupabase();
+  const { data, error } = await client.auth.signInWithPassword({
     email: email.trim(),
     password,
   });
@@ -157,7 +175,8 @@ export async function signInWithEmail(email: string, password: string) {
 }
 
 export async function signUpWithEmail(email: string, password: string, displayName: string) {
-  const { data, error } = await supabase.auth.signUp({
+  const client = requireSupabase();
+  const { data, error } = await client.auth.signUp({
     email: email.trim(),
     password,
     options: {
@@ -183,7 +202,8 @@ export async function signUpWithEmail(email: string, password: string, displayNa
 }
 
 export async function resendConfirmationEmail(email: string) {
-  const { error } = await supabase.auth.resend({
+  const client = requireSupabase();
+  const { error } = await client.auth.resend({
     type: 'signup',
     email: email.trim(),
     options: {
@@ -194,16 +214,37 @@ export async function resendConfirmationEmail(email: string) {
 }
 
 export async function logOut() {
+  if (!supabase) return;
   await supabase.auth.signOut();
 }
 
 export async function getIdToken(): Promise<string> {
-  const { data } = await supabase.auth.getSession();
+  const client = requireSupabase();
+  const { data } = await client.auth.getSession();
   const token = data.session?.access_token;
   if (!token) {
     throw new Error('Debes iniciar sesión para continuar.');
   }
   return token;
+}
+
+export async function getInvitePreview(
+  code: string,
+): Promise<{ id: string; name: string; inviteCode: string } | null> {
+  if (!supabase) return null;
+  const normalized = code.trim().toUpperCase();
+  if (!normalized) return null;
+  const { data: grp } = await supabase
+    .from('family_groups')
+    .select('id, name, invite_code')
+    .eq('invite_code', normalized)
+    .maybeSingle();
+  if (!grp) return null;
+  return {
+    id: String(grp.id),
+    name: String(grp.name || ''),
+    inviteCode: String(grp.invite_code || ''),
+  };
 }
 
 function generateInviteCode(): string {
@@ -280,6 +321,13 @@ async function consolidateMedicationInSupabase(medId: string): Promise<{
   medRow: Record<string, unknown>;
   boxes: MedicationBox[];
 }> {
+  if (!supabase) {
+    throw new AuthFriendlyError(
+      `Falta configurar las variables de entorno de Supabase: ${missingSupabaseEnvVars.join(', ')}.`,
+      'missing_env',
+    );
+  }
+
   const { data: medRow, error: medErr } = await supabase
     .from('medications')
     .select('*')
@@ -335,15 +383,140 @@ async function consolidateMedicationInSupabase(medId: string): Promise<{
   return { medRow: medRow as Record<string, unknown>, boxes };
 }
 
+function extractUnitsFromCimaName(text: string): number {
+  const match =
+    /(\d+)\s*(comprimidos|c[aá]psulas|sobres|viales|ampollas|parches|supositorios|unidades|bl[ií]ster)/i.exec(
+      text,
+    );
+  if (match) {
+    const num = Number(match[1]);
+    if (num > 0 && num <= 500) return num;
+  }
+  return 30;
+}
+
+function normalizeCimaMedication(raw: Record<string, unknown>, cnCode?: string) {
+  const nombre = String(raw.nombre || '').trim();
+  const pactivos = String(raw.pactivos || '').trim();
+  const dosis = String(raw.dosis || '').trim();
+  const forma =
+    raw.formaFarmaceutica && typeof raw.formaFarmaceutica === 'object'
+      ? String((raw.formaFarmaceutica as Record<string, unknown>).nombre || '')
+      : '';
+  const presentaciones = Array.isArray(raw.presentaciones) ? raw.presentaciones : [];
+  let matchedPresName = '';
+  let resolvedCn = cnCode || '';
+
+  if (cnCode && presentaciones.length > 0) {
+    const found = presentaciones.find(
+      (p) => p && typeof p === 'object' && String((p as Record<string, unknown>).cn) === cnCode,
+    ) as Record<string, unknown> | undefined;
+    if (found) matchedPresName = String(found.nombre || '');
+  }
+  if (!matchedPresName && presentaciones.length > 0) {
+    const first = presentaciones[0] as Record<string, unknown>;
+    matchedPresName = String(first.nombre || '');
+    if (!resolvedCn && first.cn) resolvedCn = String(first.cn);
+  }
+
+  const unitsPerBox = extractUnitsFromCimaName(matchedPresName || nombre);
+  const vtm =
+    raw.vtm && typeof raw.vtm === 'object'
+      ? String((raw.vtm as Record<string, unknown>).nombre || '')
+      : '';
+  const atcs = Array.isArray(raw.atcs) ? raw.atcs : [];
+  const atcLabel =
+    atcs.length > 0 && typeof atcs[atcs.length - 1] === 'object'
+      ? String((atcs[atcs.length - 1] as Record<string, unknown>).nombre || '')
+      : '';
+
+  return {
+    cnCode: resolvedCn,
+    name: nombre,
+    presentationName: matchedPresName,
+    activeIngredient: pactivos || vtm,
+    dosePerUnit: dosis || forma,
+    unitsPerBox,
+    indication: atcLabel ? `Grupo terapéutico: ${atcLabel}` : forma,
+    lab: String(raw.labtitular || ''),
+  };
+}
+
+async function handleDirectCimaRequest(urlObj: URL): Promise<Response | null> {
+  if (urlObj.pathname === '/api/cima/search') {
+    const q = (urlObj.searchParams.get('q') || '').trim();
+    if (q.length < 2 || q.length > 80) {
+      return jsonResponse({ error: 'Introduce al menos 2 caracteres para buscar en CIMA.' }, 400);
+    }
+    try {
+      const cimaRes = await fetch(
+        `https://cima.aemps.es/cima/rest/medicamentos?nombre=${encodeURIComponent(q)}&pagina=1`,
+        { headers: { Accept: 'application/json' } },
+      );
+      if (!cimaRes.ok) {
+        return jsonResponse({ error: 'No se pudo consultar el catálogo CIMA de la AEMPS.' }, 502);
+      }
+      const data = (await cimaRes.json()) as { resultados?: Array<Record<string, unknown>> };
+      const items = (data.resultados ?? []).slice(0, 8).map((item) => normalizeCimaMedication(item));
+      return jsonResponse({ results: items });
+    } catch {
+      return jsonResponse({ error: 'Error al conectar con la API de CIMA (AEMPS).' }, 502);
+    }
+  }
+
+  const cnMatch = /^\/api\/cima\/([^/]+)$/.exec(urlObj.pathname);
+  if (cnMatch) {
+    const cn = decodeURIComponent(cnMatch[1]).replace(/\D/g, '');
+    if (!/^\d{6}$/.test(cn)) {
+      return jsonResponse(
+        { error: 'El Código Nacional (CN) debe tener exactamente 6 dígitos.' },
+        400,
+      );
+    }
+    try {
+      const cimaRes = await fetch(`https://cima.aemps.es/cima/rest/medicamento?cn=${cn}`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (cimaRes.status === 404 || cimaRes.status === 204) {
+        return jsonResponse(
+          { error: `No se encontró ningún medicamento en CIMA con CN ${cn}.` },
+          404,
+        );
+      }
+      if (!cimaRes.ok) {
+        return jsonResponse({ error: 'Error al consultar la API de CIMA (AEMPS).' }, 502);
+      }
+      const text = await cimaRes.text();
+      if (!text.trim()) {
+        return jsonResponse({ error: `Código Nacional ${cn} no encontrado en CIMA.` }, 404);
+      }
+      const raw = JSON.parse(text) as Record<string, unknown>;
+      return jsonResponse({ medication: normalizeCimaMedication(raw, cn) });
+    } catch {
+      return jsonResponse({ error: 'No se pudo consultar CIMA en este momento.' }, 502);
+    }
+  }
+
+  return null;
+}
+
 /**
- * Handles database CRUD operations directly via @supabase/supabase-js when
- * VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY are configured.
+ * Handles all database operations directly via @supabase/supabase-js without local /api routes.
  */
 async function handleDirectSupabaseRequest(
   path: string,
   method: string,
   bodyObj: Record<string, unknown>,
 ): Promise<Response | null> {
+  if (!supabase) {
+    return jsonResponse(
+      {
+        error: `Falta configurar las variables de entorno de Supabase: ${missingSupabaseEnvVars.join(', ')}.`,
+      },
+      500,
+    );
+  }
+
   const { data: sessionData } = await supabase.auth.getSession();
   const authUser = sessionData.session?.user;
 
@@ -665,14 +838,27 @@ async function handleDirectSupabaseRequest(
     }
   }
 
-  // DELETE /api/patients/:patientId/health-card
+  // GET / DELETE /api/patients/:patientId/health-card
   const patientHcMatch = /^\/api\/patients\/([^/]+)\/health-card$/.exec(path);
-  if (patientHcMatch && method === 'DELETE') {
-    await supabase
-      .from('patients')
-      .update({ health_card_url: null })
-      .eq('id', patientHcMatch[1]);
-    return jsonResponse({ ok: true });
+  if (patientHcMatch) {
+    if (method === 'GET') {
+      const { data: pat } = await supabase
+        .from('patients')
+        .select('health_card_url')
+        .eq('id', patientHcMatch[1])
+        .maybeSingle();
+      if (!pat?.health_card_url) {
+        return jsonResponse({ error: 'Tarjeta sanitaria no disponible.' }, 404);
+      }
+      return fetch(String(pat.health_card_url));
+    }
+    if (method === 'DELETE') {
+      await supabase
+        .from('patients')
+        .update({ health_card_url: null })
+        .eq('id', patientHcMatch[1]);
+      return jsonResponse({ ok: true });
+    }
   }
 
   // POST /api/patients/:patientId/medications
@@ -939,9 +1125,19 @@ async function handleDirectSupabaseRequest(
 }
 
 export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
-  if (isExternalSupabase && input.startsWith('/api/')) {
-    const urlObj = new URL(input, window.location.origin);
-    const method = (init.method || 'GET').toUpperCase();
+  requireSupabase();
+
+  const urlObj = new URL(input, window.location.origin);
+  const method = (init.method || 'GET').toUpperCase();
+
+  // Direct CIMA AEMPS public catalog lookup (no local /api/cima call needed)
+  if (method === 'GET' && urlObj.pathname.startsWith('/api/cima/')) {
+    const cimaRes = await handleDirectCimaRequest(urlObj);
+    if (cimaRes) return cimaRes;
+  }
+
+  // Direct Supabase CRUD operations (no local /api/* calls)
+  if (input.startsWith('/api/')) {
     let bodyObj: Record<string, unknown> = {};
     if (typeof init.body === 'string' && init.body.trim().startsWith('{')) {
       try {
@@ -952,6 +1148,13 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
     }
     const directRes = await handleDirectSupabaseRequest(urlObj.pathname, method, bodyObj);
     if (directRes) return directRes;
+  }
+
+  // Server-side AI document extraction endpoints only (requires server-side GEMINI_API_KEY)
+  const isAiExtractEndpoint =
+    urlObj.pathname === '/api/ptu/extract' || urlObj.pathname === '/api/health-card/extract';
+  if (!isAiExtractEndpoint) {
+    return jsonResponse({ error: 'Operación no soportada.' }, 404);
   }
 
   const token = await getIdToken();

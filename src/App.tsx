@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   ChevronDown,
   FileUp,
@@ -10,7 +11,15 @@ import {
   QrCode,
   UserRound,
 } from 'lucide-react';
-import { authFetch, logOut, supabase, type SupabaseAuthUser } from './lib/supabase';
+import {
+  authFetch,
+  getInvitePreview,
+  isSupabaseConfigured,
+  logOut,
+  missingSupabaseEnvVars,
+  supabase,
+  type SupabaseAuthUser,
+} from './lib/supabase';
 import { computeLiveMedicationState } from './lib/stockMath';
 import { useRealtimeGroup } from './hooks/useRealtimeGroup';
 import type {
@@ -113,14 +122,13 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Preview invite code if present in URL
+  // Preview invite code directly via Supabase if present in URL
   useEffect(() => {
-    if (!pendingInviteCode) return;
-    fetch(`/api/invites/${encodeURIComponent(pendingInviteCode)}`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { group?: { name: string } } | null) => {
-        if (data?.group?.name) {
-          setPendingInviteGroupName(data.group.name);
+    if (!pendingInviteCode || !isSupabaseConfigured) return;
+    getInvitePreview(pendingInviteCode)
+      .then((group) => {
+        if (group?.name) {
+          setPendingInviteGroupName(group.name);
         }
       })
       .catch(() => {});
@@ -129,6 +137,14 @@ export default function App() {
   // Listen to Supabase Auth state
   useEffect(() => {
     let mounted = true;
+
+    if (!supabase) {
+      setSupabaseUser(null);
+      setAuthReady(true);
+      return () => {
+        mounted = false;
+      };
+    }
 
     supabase.auth
       .getSession()
@@ -383,6 +399,51 @@ export default function App() {
       (m) => computeLiveMedicationState(m, nowTick).needsPurchase,
     ).length;
   }, [groupState, nowTick]);
+
+  // Missing Supabase environment variables warning
+  if (!isSupabaseConfigured) {
+    return (
+      <div className="min-h-[100dvh] w-full bg-[#E2E8F0] flex justify-center">
+        <div className="w-full max-w-[430px] min-h-[100dvh] bg-[#F8FAFC] flex flex-col justify-center px-5 py-6 border-x border-[#E2E8F0]">
+          <div className="rounded-2xl bg-white border border-[#DC2626] p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-red-50 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5 text-[#DC2626]" />
+              </div>
+              <div className="min-w-0">
+                <h1 className="text-base font-extrabold text-[#0F172A]">
+                  Falta configurar Supabase
+                </h1>
+                <p className="text-xs text-[#64748B] mt-1">
+                  No se puede iniciar la aplicación porque faltan una o más variables de entorno
+                  obligatorias de Supabase:
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-red-50 border border-red-200 p-3 space-y-1.5">
+              {missingSupabaseEnvVars.map((varName) => (
+                <div
+                  key={varName}
+                  className="text-xs font-mono-code font-bold text-[#DC2626] flex items-center gap-2"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#DC2626] shrink-0" />
+                  <span>{varName} está vacía o no definida</span>
+                </div>
+              ))}
+            </div>
+
+            <p className="text-xs text-[#64748B] leading-relaxed">
+              Define <span className="font-mono-code font-semibold text-[#0F172A]">VITE_SUPABASE_URL</span>{' '}
+              y <span className="font-mono-code font-semibold text-[#0F172A]">VITE_SUPABASE_ANON_KEY</span>{' '}
+              en tus variables de entorno (o archivo <span className="font-mono-code font-semibold text-[#0F172A]">.env</span>)
+              y vuelve a recargar o desplegar la aplicación.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   // Loading auth
   if (!authReady) {
