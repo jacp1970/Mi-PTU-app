@@ -975,8 +975,8 @@ export default function App() {
           )}
         </main>
 
-        {/* Single Floating Action Button (FAB 56x56) above bottom bar */}
-        {groups.length > 0 && (
+        {/* Single Floating Action Button (FAB 56x56) above bottom bar (Botiquín only) */}
+        {groups.length > 0 && activeTab === 'botiquin' && (
           <div className="fixed bottom-[104px] left-1/2 -translate-x-1/2 w-full max-w-[430px] pointer-events-none z-30 flex justify-end px-4">
             <button
               type="button"
