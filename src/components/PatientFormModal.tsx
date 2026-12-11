@@ -121,7 +121,8 @@ export const PatientFormModal: React.FC<PatientFormModalProps> = ({
           serverError =
             res.status === 413
               ? 'El archivo supera el tamaño máximo permitido (4 MB). Prueba con una foto o un PDF más ligero.'
-              : data.error || 'No se pudieron extraer todos los datos de la tarjeta.';
+              : data.error ||
+                `El servidor devolvió un error al analizar la tarjeta (código ${res.status}).`;
         }
       } catch (err) {
         serverError =

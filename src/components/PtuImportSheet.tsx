@@ -76,7 +76,9 @@ export const PtuImportSheet: React.FC<PtuImportSheetProps> = ({
             'El archivo supera el tamaño máximo permitido (4 MB). Sube un PDF más ligero o haz una foto de la hoja.',
           );
         }
-        throw new Error(data.error || 'No se pudo leer el documento PTU.');
+        throw new Error(
+          data.error || `El servidor devolvió un error al analizar el PTU (código ${res.status}).`,
+        );
       }
 
       const extractedMeds = Array.isArray(data.medications) ? data.medications : [];
