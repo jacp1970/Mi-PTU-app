@@ -1,5 +1,6 @@
 -- =============================================================================
--- Mi PTU - Esquema SQL para Supabase (PostgreSQL)
+-- Mi PTU - Esquema SQL + Reglas RLS Definitivas para Supabase (PostgreSQL)
+-- Aislamiento estricto multi-familia (tenant isolation por family_group_id)
 -- =============================================================================
 
 create extension if not exists "pgcrypto";
@@ -70,7 +71,41 @@ create table if not exists public.medication_boxes (
   created_at timestamptz not null default now()
 );
 
--- 6. Funciones RPC para enlaces de invitación (permiten unirse aunque RLS esté activo)
+-- 6. Índices para rendimiento de las comprobaciones RLS
+create index if not exists idx_family_members_user_group
+  on public.family_members (user_id, family_group_id);
+create index if not exists idx_family_members_group_user
+  on public.family_members (family_group_id, user_id);
+create index if not exists idx_patients_family_group_id
+  on public.patients (family_group_id);
+create index if not exists idx_medications_family_group_id
+  on public.medications (family_group_id);
+create index if not exists idx_medications_patient_id
+  on public.medications (patient_id);
+create index if not exists idx_medication_boxes_family_group_id
+  on public.medication_boxes (family_group_id);
+create index if not exists idx_medication_boxes_medication_id
+  on public.medication_boxes (medication_id);
+
+-- 7. Helper SECURITY DEFINER para comprobar pertenencia a una familia sin recursión RLS
+create or replace function public.is_family_member(p_group_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select auth.uid() is not null
+    and p_group_id is not null
+    and exists (
+      select 1
+      from public.family_members fm
+      where fm.family_group_id = p_group_id
+        and fm.user_id = auth.uid()
+    );
+$$;
+
+-- 8. Funciones RPC seguras para crear familias e invitaciones (única vía para añadir miembros)
 create or replace function public.preview_family_invite(p_invite_code text)
 returns table (id uuid, name text, invite_code text)
 language sql
@@ -79,7 +114,8 @@ set search_path = public
 as $$
   select fg.id, fg.name, fg.invite_code
   from public.family_groups fg
-  where upper(fg.invite_code) = upper(trim(coalesce(p_invite_code, '')))
+  where length(regexp_replace(upper(trim(coalesce(p_invite_code, ''))), '[^A-Z0-9]', '', 'g')) >= 6
+    and upper(fg.invite_code) = regexp_replace(upper(trim(coalesce(p_invite_code, ''))), '[^A-Z0-9]', '', 'g')
   limit 1;
 $$;
 
@@ -91,15 +127,20 @@ set search_path = public
 as $$
 declare
   v_uid uuid := auth.uid();
+  v_clean_code text := regexp_replace(upper(trim(coalesce(p_invite_code, ''))), '[^A-Z0-9]', '', 'g');
   v_group public.family_groups%rowtype;
 begin
   if v_uid is null then
     raise exception 'Debes iniciar sesión para aceptar la invitación.';
   end if;
 
+  if length(v_clean_code) < 6 then
+    raise exception 'Código de invitación no válido.';
+  end if;
+
   select * into v_group
   from public.family_groups fg
-  where upper(fg.invite_code) = upper(trim(coalesce(p_invite_code, '')))
+  where upper(fg.invite_code) = v_clean_code
   limit 1;
 
   if not found then
@@ -123,7 +164,7 @@ as $$
 declare
   v_uid uuid := auth.uid();
   v_clean_name text := trim(coalesce(p_name, ''));
-  v_clean_code text := upper(trim(coalesce(p_invite_code, '')));
+  v_clean_code text := regexp_replace(upper(trim(coalesce(p_invite_code, ''))), '[^A-Z0-9]', '', 'g');
   v_group public.family_groups%rowtype;
 begin
   if v_uid is null then
@@ -134,8 +175,8 @@ begin
     raise exception 'El nombre del grupo es obligatorio.';
   end if;
 
-  if v_clean_code = '' then
-    v_clean_code := upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 8));
+  if length(v_clean_code) < 6 then
+    v_clean_code := upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 10));
   end if;
 
   insert into public.family_groups (name, invite_code, created_by)
@@ -151,7 +192,205 @@ begin
 end;
 $$;
 
+-- Permisos mínimos en funciones RPC
+revoke all on function public.is_family_member(uuid) from public;
+revoke all on function public.preview_family_invite(text) from public;
+revoke all on function public.accept_family_invite(text) from public;
+revoke all on function public.create_family_group(text, text) from public;
+
+grant execute on function public.is_family_member(uuid) to authenticated;
 grant execute on function public.preview_family_invite(text) to anon, authenticated;
 grant execute on function public.accept_family_invite(text) to authenticated;
 grant execute on function public.create_family_group(text, text) to authenticated;
 
+-- 9. Privilegios mínimos a nivel de tabla (cero acceso directo para anon)
+revoke all on table
+  public.family_groups,
+  public.family_members,
+  public.patients,
+  public.medications,
+  public.medication_boxes
+from anon, public;
+
+grant select, update, delete on table public.family_groups to authenticated;
+grant select, delete on table public.family_members to authenticated;
+grant select, insert, update, delete on table
+  public.patients,
+  public.medications,
+  public.medication_boxes
+to authenticated;
+
+-- 10. Activar RLS y eliminar cualquier política previa permisiva o heredada
+alter table public.family_groups enable row level security;
+alter table public.family_members enable row level security;
+alter table public.patients enable row level security;
+alter table public.medications enable row level security;
+alter table public.medication_boxes enable row level security;
+
+do $$
+declare
+  pol record;
+begin
+  for pol in
+    select schemaname, tablename, policyname
+    from pg_policies
+    where schemaname = 'public'
+      and tablename in (
+        'family_groups',
+        'family_members',
+        'patients',
+        'medications',
+        'medication_boxes'
+      )
+  loop
+    execute format('drop policy if exists %I on %I.%I', pol.policyname, pol.schemaname, pol.tablename);
+  end loop;
+end
+$$;
+
+-- 11. Políticas RLS definitivas (aislamiento total entre familias)
+
+-- family_groups: solo los miembros pueden leer, renombrar/renovar código o eliminar su familia.
+-- La creación directa está bloqueada; se realiza exclusivamente mediante RPC create_family_group.
+create policy rls_family_groups_select
+  on public.family_groups
+  for select
+  to authenticated
+  using (public.is_family_member(id));
+
+create policy rls_family_groups_update
+  on public.family_groups
+  for update
+  to authenticated
+  using (public.is_family_member(id))
+  with check (public.is_family_member(id));
+
+create policy rls_family_groups_delete
+  on public.family_groups
+  for delete
+  to authenticated
+  using (public.is_family_member(id));
+
+-- family_members: cada usuario solo ve miembros de sus propias familias y solo puede eliminarse a sí mismo (salir).
+-- INSERT y UPDATE directos están bloqueados; unirse solo es posible vía accept_family_invite o create_family_group.
+create policy rls_family_members_select
+  on public.family_members
+  for select
+  to authenticated
+  using (user_id = auth.uid() or public.is_family_member(family_group_id));
+
+create policy rls_family_members_delete_self
+  on public.family_members
+  for delete
+  to authenticated
+  using (user_id = auth.uid());
+
+-- patients: acceso estricto solo a miembros de la misma familia
+create policy rls_patients_select
+  on public.patients
+  for select
+  to authenticated
+  using (public.is_family_member(family_group_id));
+
+create policy rls_patients_insert
+  on public.patients
+  for insert
+  to authenticated
+  with check (public.is_family_member(family_group_id));
+
+create policy rls_patients_update
+  on public.patients
+  for update
+  to authenticated
+  using (public.is_family_member(family_group_id))
+  with check (public.is_family_member(family_group_id));
+
+create policy rls_patients_delete
+  on public.patients
+  for delete
+  to authenticated
+  using (public.is_family_member(family_group_id));
+
+-- medications: acceso estricto a miembros + verificación de que patient_id pertenece a la misma familia
+create policy rls_medications_select
+  on public.medications
+  for select
+  to authenticated
+  using (public.is_family_member(family_group_id));
+
+create policy rls_medications_insert
+  on public.medications
+  for insert
+  to authenticated
+  with check (
+    public.is_family_member(family_group_id)
+    and exists (
+      select 1
+      from public.patients p
+      where p.id = patient_id
+        and p.family_group_id = medications.family_group_id
+    )
+  );
+
+create policy rls_medications_update
+  on public.medications
+  for update
+  to authenticated
+  using (public.is_family_member(family_group_id))
+  with check (
+    public.is_family_member(family_group_id)
+    and exists (
+      select 1
+      from public.patients p
+      where p.id = patient_id
+        and p.family_group_id = medications.family_group_id
+    )
+  );
+
+create policy rls_medications_delete
+  on public.medications
+  for delete
+  to authenticated
+  using (public.is_family_member(family_group_id));
+
+-- medication_boxes: acceso estricto a miembros + verificación de que medication_id pertenece a la misma familia
+create policy rls_medication_boxes_select
+  on public.medication_boxes
+  for select
+  to authenticated
+  using (public.is_family_member(family_group_id));
+
+create policy rls_medication_boxes_insert
+  on public.medication_boxes
+  for insert
+  to authenticated
+  with check (
+    public.is_family_member(family_group_id)
+    and exists (
+      select 1
+      from public.medications m
+      where m.id = medication_id
+        and m.family_group_id = medication_boxes.family_group_id
+    )
+  );
+
+create policy rls_medication_boxes_update
+  on public.medication_boxes
+  for update
+  to authenticated
+  using (public.is_family_member(family_group_id))
+  with check (
+    public.is_family_member(family_group_id)
+    and exists (
+      select 1
+      from public.medications m
+      where m.id = medication_id
+        and m.family_group_id = medication_boxes.family_group_id
+    )
+  );
+
+create policy rls_medication_boxes_delete
+  on public.medication_boxes
+  for delete
+  to authenticated
+  using (public.is_family_member(family_group_id));
