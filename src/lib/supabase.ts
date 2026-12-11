@@ -812,6 +812,41 @@ async function handleDirectSupabaseRequest(
         return jsonResponse({ error: 'El nombre del grupo es obligatorio.' }, 400);
       }
       const inviteCode = generateInviteCode();
+
+      // 1. Prefer atomic SECURITY DEFINER RPC (inserts group + admin membership in one step)
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('create_family_group', {
+        p_name: name,
+        p_invite_code: inviteCode,
+      });
+
+      if (!rpcErr && rpcData) {
+        const row = Array.isArray(rpcData)
+          ? (rpcData[0] as Record<string, unknown> | undefined)
+          : (rpcData as Record<string, unknown>);
+        if (row && row.id) {
+          return jsonResponse(
+            {
+              group: {
+                id: String(row.id),
+                name: String(row.name || name),
+                inviteCode: String(row.invite_code || inviteCode),
+                createdBy: String(row.created_by || uid),
+                createdAt: String(row.created_at || new Date().toISOString()),
+              },
+            },
+            201,
+          );
+        }
+      }
+
+      if (rpcErr && !isMissingRpcFunctionError(rpcErr)) {
+        return jsonResponse(
+          { error: rpcErr.message || 'No se pudo crear el grupo familiar.' },
+          500,
+        );
+      }
+
+      // 2. Fallback to direct table inserts when RPC is not installed yet
       const { data: grp, error: grpErr } = await supabase
         .from('family_groups')
         .insert({

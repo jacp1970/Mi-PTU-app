@@ -9,7 +9,7 @@ create table if not exists public.family_groups (
   id uuid primary key default gen_random_uuid(),
   name text not null,
   invite_code text not null unique,
-  created_by text not null,
+  created_by uuid not null,
   created_at timestamptz not null default now()
 );
 
@@ -17,7 +17,7 @@ create table if not exists public.family_groups (
 create table if not exists public.family_members (
   id uuid primary key default gen_random_uuid(),
   family_group_id uuid not null references public.family_groups(id) on delete cascade,
-  user_id text not null,
+  user_id uuid not null,
   role text not null default 'admin',
   joined_at timestamptz not null default now(),
   unique (family_group_id, user_id)
@@ -89,10 +89,10 @@ security definer
 set search_path = public
 as $$
 declare
-  v_uid text := auth.uid()::text;
+  v_uid uuid := auth.uid();
   v_group public.family_groups%rowtype;
 begin
-  if v_uid is null or v_uid = '' then
+  if v_uid is null then
     raise exception 'Debes iniciar sesión para aceptar la invitación.';
   end if;
 
@@ -113,6 +113,44 @@ begin
 end;
 $$;
 
+create or replace function public.create_family_group(p_name text, p_invite_code text)
+returns table (id uuid, name text, invite_code text, created_by text, created_at timestamptz)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_clean_name text := trim(coalesce(p_name, ''));
+  v_clean_code text := upper(trim(coalesce(p_invite_code, '')));
+  v_group public.family_groups%rowtype;
+begin
+  if v_uid is null then
+    raise exception 'Debes iniciar sesión para crear un grupo familiar.';
+  end if;
+
+  if v_clean_name = '' then
+    raise exception 'El nombre del grupo es obligatorio.';
+  end if;
+
+  if v_clean_code = '' then
+    v_clean_code := upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 8));
+  end if;
+
+  insert into public.family_groups (name, invite_code, created_by)
+  values (v_clean_name, v_clean_code, v_uid)
+  returning * into v_group;
+
+  insert into public.family_members (family_group_id, user_id, role)
+  values (v_group.id, v_uid, 'admin')
+  on conflict (family_group_id, user_id) do nothing;
+
+  return query
+  select v_group.id, v_group.name, v_group.invite_code, v_group.created_by::text, v_group.created_at;
+end;
+$$;
+
 grant execute on function public.preview_family_invite(text) to anon, authenticated;
 grant execute on function public.accept_family_invite(text) to authenticated;
+grant execute on function public.create_family_group(text, text) to authenticated;
 
