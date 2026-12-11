@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  CalendarClock,
   CheckCircle2,
   CreditCard,
   Edit3,
@@ -9,6 +10,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { authFetch } from '../lib/supabase';
+import { getPtuExpiryStatus } from '../lib/ptuExpiry';
 import { computeLiveMedicationState } from '../lib/stockMath';
 import type { Medication, Patient } from '../types/ptu';
 import { BarcodeDisplay } from './BarcodeDisplay';
@@ -144,6 +146,22 @@ export const FarmaciaView: React.FC<FarmaciaViewProps> = ({
                 {featuredPatient.notes && (
                   <p className="text-xs text-[#64748B] mt-0.5">{featuredPatient.notes}</p>
                 )}
+                {(() => {
+                  const ptuStatus = getPtuExpiryStatus(featuredPatient, nowTick);
+                  if (!ptuStatus) return null;
+                  const tone =
+                    ptuStatus.severity === 'expired' || ptuStatus.severity === 'urgent'
+                      ? 'text-[#DC2626] font-bold'
+                      : ptuStatus.severity === 'warning'
+                        ? 'text-[#B45309] font-bold'
+                        : 'text-[#64748B] font-medium';
+                  return (
+                    <p className={`text-xs mt-1 inline-flex items-center gap-1 tabular-nums ${tone}`}>
+                      <CalendarClock className="w-3.5 h-3.5 shrink-0" />
+                      <span>{ptuStatus.shortLabel}</span>
+                    </p>
+                  );
+                })()}
               </div>
             </div>
             <button

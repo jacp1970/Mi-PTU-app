@@ -1,5 +1,6 @@
 import React from 'react';
-import { CreditCard, Edit3, Plus } from 'lucide-react';
+import { AlertTriangle, Bell, CalendarClock, CreditCard, Edit3, Plus } from 'lucide-react';
+import { getPtuExpiryStatus } from '../lib/ptuExpiry';
 import { computeLiveMedicationState } from '../lib/stockMath';
 import type { Medication, Patient } from '../types/ptu';
 import { Icon3D } from './Icon3D';
@@ -68,6 +69,7 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
               (m) => computeLiveMedicationState(m, nowTick).needsPurchase,
             ).length;
             const birthFormatted = formatBirthDate(patient.birthDate);
+            const ptuStatus = getPtuExpiryStatus(patient, nowTick);
 
             return (
               <article
@@ -113,6 +115,40 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
                     <CreditCard className="w-4 h-4 text-[#0284C7] shrink-0" />
                     <span className="text-[#64748B]">CIP:</span>
                     <span className="font-mono-code font-bold tabular-nums">{patient.cipCode}</span>
+                  </div>
+                )}
+
+                {ptuStatus && (
+                  <div
+                    className={`rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-xs ${
+                      ptuStatus.severity === 'expired' || ptuStatus.severity === 'urgent'
+                        ? 'bg-red-50 border border-red-200 text-[#DC2626]'
+                        : ptuStatus.severity === 'warning'
+                          ? 'bg-amber-50 border border-amber-200 text-[#B45309]'
+                          : 'bg-[#F8FAFC] border border-[#E2E8F0] text-[#0F172A]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {ptuStatus.shouldAlert || ptuStatus.isExpired ? (
+                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                      ) : (
+                        <CalendarClock className="w-4 h-4 text-[#0284C7] shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <p className="font-bold leading-snug tabular-nums">
+                          {ptuStatus.shortLabel}
+                        </p>
+                        <p className="text-[11px] opacity-85 tabular-nums">
+                          Caduca: {ptuStatus.formattedExpiryDate}
+                          {ptuStatus.alertEnabled
+                            ? ` · Aviso ${ptuStatus.alertDaysBefore}d antes`
+                            : ' · Aviso desactivado'}
+                        </p>
+                      </div>
+                    </div>
+                    {ptuStatus.alertEnabled && (
+                      <Bell className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                    )}
                   </div>
                 )}
 

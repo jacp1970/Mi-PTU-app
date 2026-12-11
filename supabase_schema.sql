@@ -30,6 +30,9 @@ create table if not exists public.patients (
   name text not null,
   birth_date date,
   health_card_cip text,
+  ptu_expiry_date date,
+  ptu_alert_enabled boolean not null default false,
+  ptu_alert_days_before integer not null default 15,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );

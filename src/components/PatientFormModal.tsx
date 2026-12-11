@@ -1,6 +1,9 @@
 import React, { useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Bell,
+  BellOff,
+  CalendarClock,
   Camera,
   CheckCircle2,
   FileUp,
@@ -13,6 +16,10 @@ import {
   compressFileIfImage,
   tryDetectBarcodeFromImageFile,
 } from '../lib/imageCompress';
+import {
+  computeAlertStartDateFormatted,
+  getPtuExpiryStatus,
+} from '../lib/ptuExpiry';
 import type { Patient } from '../types/ptu';
 import { BarcodeDisplay } from './BarcodeDisplay';
 
@@ -45,6 +52,20 @@ export const PatientFormModal: React.FC<PatientFormModalProps> = ({
   const [birthDate, setBirthDate] = useState(patient?.birthDate ?? '');
   const [cipCode, setCipCode] = useState(patient?.cipCode ?? '');
   const [notes, setNotes] = useState(patient?.notes ?? '');
+  const [ptuExpiryDate, setPtuExpiryDate] = useState(patient?.ptuExpiryDate ?? '');
+  const [ptuAlertEnabled, setPtuAlertEnabled] = useState(
+    Boolean(patient?.ptuAlertEnabled && patient?.ptuExpiryDate),
+  );
+  const [ptuAlertDaysInput, setPtuAlertDaysInput] = useState(
+    String(patient?.ptuAlertDaysBefore || 15),
+  );
+  const [notificationPermission, setNotificationPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() =>
+    typeof window !== 'undefined' && 'Notification' in window
+      ? Notification.permission
+      : 'unsupported',
+  );
 
   const [analyzingCard, setAnalyzingCard] = useState(false);
   const [extractionSuccess, setExtractionSuccess] = useState<string | null>(null);
@@ -52,6 +73,21 @@ export const PatientFormModal: React.FC<PatientFormModalProps> = ({
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const parsedAlertDays = Math.max(
+    1,
+    Math.min(365, Math.round(Number(ptuAlertDaysInput)) || 15),
+  );
+
+  const handleRequestNotifications = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    try {
+      const result = await Notification.requestPermission();
+      setNotificationPermission(result);
+    } catch {
+      // Ignore browser permission errors
+    }
+  };
 
   const handleAnalyzeCardFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const rawFile = e.target.files?.[0];
@@ -143,6 +179,13 @@ export const PatientFormModal: React.FC<PatientFormModalProps> = ({
     try {
       let targetPatientId = patient?.id;
 
+      const normalizedPtuExpiry = ptuExpiryDate.trim() || null;
+      const normalizedAlertEnabled = Boolean(normalizedPtuExpiry && ptuAlertEnabled);
+      const normalizedAlertDays = Math.max(
+        1,
+        Math.min(365, Math.round(Number(ptuAlertDaysInput)) || 15),
+      );
+
       if (isEditing && patient) {
         const res = await authFetch(`/api/patients/${patient.id}`, {
           method: 'PATCH',
@@ -151,6 +194,9 @@ export const PatientFormModal: React.FC<PatientFormModalProps> = ({
             birthDate: birthDate || null,
             cipCode: cipCode.trim().toUpperCase() || null,
             notes: notes.trim() || null,
+            ptuExpiryDate: normalizedPtuExpiry,
+            ptuAlertEnabled: normalizedAlertEnabled,
+            ptuAlertDaysBefore: normalizedAlertDays,
           }),
         });
         if (!res.ok) {
@@ -171,6 +217,9 @@ export const PatientFormModal: React.FC<PatientFormModalProps> = ({
             birthDate: birthDate || null,
             cipCode: cipCode.trim().toUpperCase() || null,
             notes: notes.trim() || null,
+            ptuExpiryDate: normalizedPtuExpiry,
+            ptuAlertEnabled: normalizedAlertEnabled,
+            ptuAlertDaysBefore: normalizedAlertDays,
           }),
         });
         const data = (await res.json().catch(() => ({}))) as {
@@ -341,6 +390,168 @@ export const PatientFormModal: React.FC<PatientFormModalProps> = ({
               onChange={(e) => setBirthDate(e.target.value)}
               className="w-full min-h-[48px] rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3.5 text-sm tabular-nums text-[#0F172A] focus:bg-white focus:border-[#0284C7] focus:outline-none"
             />
+          </div>
+
+          {/* Optional PTU Expiry Date & Advance Alert Configuration */}
+          <div className="rounded-2xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <CalendarClock className="w-4 h-4 text-[#0284C7] shrink-0" />
+                <div>
+                  <p className="text-xs font-bold text-[#0F172A]">
+                    Caducidad del PTU (opcional)
+                  </p>
+                  <p className="text-[11px] text-[#64748B]">
+                    Controla cuándo hay que renovar la hoja de tratamiento
+                  </p>
+                </div>
+              </div>
+              {ptuExpiryDate && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPtuExpiryDate('');
+                    setPtuAlertEnabled(false);
+                  }}
+                  className="text-[11px] font-bold text-[#64748B] hover:text-[#DC2626] px-2 py-1 rounded-lg shrink-0"
+                >
+                  Quitar
+                </button>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#0F172A] mb-1.5">
+                Fecha de caducidad del PTU
+              </label>
+              <input
+                type="date"
+                value={ptuExpiryDate}
+                onChange={(e) => {
+                  const nextDate = e.target.value;
+                  setPtuExpiryDate(nextDate);
+                  if (!nextDate) {
+                    setPtuAlertEnabled(false);
+                  }
+                }}
+                className="w-full min-h-[48px] rounded-xl border border-[#E2E8F0] bg-white px-3.5 text-sm tabular-nums text-[#0F172A] focus:border-[#0284C7] focus:outline-none"
+              />
+            </div>
+
+            {ptuExpiryDate && (
+              <div className="space-y-3 pt-1 border-t border-[#E2E8F0]">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={ptuAlertEnabled}
+                  onClick={() => setPtuAlertEnabled((prev) => !prev)}
+                  className="w-full min-h-[48px] px-3 rounded-xl border border-[#E2E8F0] bg-white flex items-center justify-between gap-3 text-left transition"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    {ptuAlertEnabled ? (
+                      <Bell className="w-4 h-4 text-[#D97706] shrink-0" />
+                    ) : (
+                      <BellOff className="w-4 h-4 text-[#64748B] shrink-0" />
+                    )}
+                    <span className="text-xs font-bold text-[#0F172A]">
+                      Avisar antes de que caduque
+                    </span>
+                  </span>
+                  <span
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                      ptuAlertEnabled ? 'bg-[#0284C7]' : 'bg-[#CBD5E1]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                        ptuAlertEnabled ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </span>
+                </button>
+
+                {ptuAlertEnabled && (
+                  <div className="space-y-2.5">
+                    <div>
+                      <label className="block text-xs font-semibold text-[#0F172A] mb-1.5">
+                        Antelación del aviso
+                      </label>
+                      <div className="grid grid-cols-4 gap-1.5 mb-2">
+                        {[7, 15, 30, 60].map((presetDays) => {
+                          const selected = parsedAlertDays === presetDays;
+                          return (
+                            <button
+                              key={presetDays}
+                              type="button"
+                              onClick={() => setPtuAlertDaysInput(String(presetDays))}
+                              className={`min-h-[40px] rounded-xl text-xs font-bold tabular-nums border transition ${
+                                selected
+                                  ? 'bg-[#0284C7] text-white border-[#0284C7]'
+                                  : 'bg-white text-[#0F172A] border-[#E2E8F0]'
+                              }`}
+                            >
+                              {presetDays} d
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min={1}
+                          max={365}
+                          inputMode="numeric"
+                          value={ptuAlertDaysInput}
+                          onChange={(e) => setPtuAlertDaysInput(e.target.value)}
+                          onBlur={() => setPtuAlertDaysInput(String(parsedAlertDays))}
+                          className="w-24 min-h-[44px] rounded-xl border border-[#E2E8F0] bg-white px-3 text-sm font-bold tabular-nums text-[#0F172A] focus:border-[#0284C7] focus:outline-none"
+                        />
+                        <span className="text-xs font-medium text-[#64748B]">
+                          días antes de la caducidad
+                        </span>
+                      </div>
+                    </div>
+
+                    {(() => {
+                      const previewStatus = getPtuExpiryStatus({
+                        ptuExpiryDate,
+                        ptuAlertEnabled: true,
+                        ptuAlertDaysBefore: parsedAlertDays,
+                      });
+                      const startFormatted = computeAlertStartDateFormatted(
+                        ptuExpiryDate,
+                        parsedAlertDays,
+                      );
+                      if (!previewStatus) return null;
+                      return (
+                        <div
+                          className={`rounded-xl px-3 py-2 text-xs font-semibold leading-snug ${
+                            previewStatus.shouldAlert
+                              ? 'bg-amber-50 border border-amber-200 text-[#B45309]'
+                              : 'bg-[#F0F9FF] border border-[#BAE6FD] text-[#0369A1]'
+                          }`}
+                        >
+                          {previewStatus.shouldAlert
+                            ? `${previewStatus.shortLabel}. El aviso se mostrará de inmediato.`
+                            : `La app te avisará a partir del ${startFormatted} (${parsedAlertDays} días antes).`}
+                        </div>
+                      );
+                    })()}
+
+                    {notificationPermission === 'default' && (
+                      <button
+                        type="button"
+                        onClick={handleRequestNotifications}
+                        className="w-full min-h-[40px] px-3 rounded-xl border border-[#BAE6FD] bg-white text-[#0284C7] text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                      >
+                        <Bell className="w-3.5 h-3.5 shrink-0" />
+                        <span>Activar también avisos del dispositivo</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div>

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  Bell,
   ChevronDown,
   FileUp,
   Loader2,
@@ -11,6 +12,7 @@ import {
   QrCode,
   RefreshCw,
   UserRound,
+  X,
 } from 'lucide-react';
 import {
   authFetch,
@@ -21,6 +23,11 @@ import {
   supabase,
   type SupabaseAuthUser,
 } from './lib/supabase';
+import {
+  getPtuExpiryStatus,
+  getTodayLocalKey,
+  type PtuExpiryStatus,
+} from './lib/ptuExpiry';
 import { computeLiveMedicationState } from './lib/stockMath';
 import { useRealtimeGroup } from './hooks/useRealtimeGroup';
 import type {
@@ -45,6 +52,19 @@ import { PatientsView } from './components/PatientsView';
 import { PtuImportSheet } from './components/PtuImportSheet';
 
 const STORAGE_GROUP_KEY = 'mi_ptu_active_group_id';
+const STORAGE_DISMISSED_PTU_ALERTS_KEY = 'mi_ptu_dismissed_ptu_alerts_v1';
+const STORAGE_NOTIFIED_PTU_ALERTS_KEY = 'mi_ptu_notified_ptu_alerts_v1';
+
+function readAlertDateMap(storageKey: string): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
 
 const NAV_ITEMS: Array<{ id: AppTab; label: string; icon: Icon3DType }> = [
   { id: 'botiquin', label: 'Botiquín', icon: 'botiquin' },
@@ -411,6 +431,93 @@ export default function App() {
     ).length;
   }, [groupState, nowTick]);
 
+  const [dismissedPtuAlerts, setDismissedPtuAlerts] = useState<Record<string, string>>(() =>
+    readAlertDateMap(STORAGE_DISMISSED_PTU_ALERTS_KEY),
+  );
+
+  const todayKey = useMemo(() => getTodayLocalKey(nowTick), [nowTick]);
+
+  const activePtuAlerts = useMemo(() => {
+    const patients = groupState?.patients ?? [];
+    return patients
+      .map((patient) => ({
+        patient,
+        status: getPtuExpiryStatus(patient, nowTick),
+      }))
+      .filter(
+        (item): item is { patient: Patient; status: PtuExpiryStatus } =>
+          item.status !== null && item.status.shouldAlert,
+      )
+      .sort((a, b) => a.status.daysUntilExpiry - b.status.daysUntilExpiry);
+  }, [groupState?.patients, nowTick]);
+
+  const visiblePtuAlerts = useMemo(() => {
+    return activePtuAlerts.filter(({ patient, status }) => {
+      const alertKey = `${patient.id}:${status.expiryDate}`;
+      return dismissedPtuAlerts[alertKey] !== todayKey;
+    });
+  }, [activePtuAlerts, dismissedPtuAlerts, todayKey]);
+
+  const hasUrgentPtuAlert = useMemo(
+    () =>
+      activePtuAlerts.some(
+        ({ status }) => status.severity === 'expired' || status.severity === 'urgent',
+      ),
+    [activePtuAlerts],
+  );
+
+  const handleDismissPtuAlertToday = (patientId: string, expiryDate: string) => {
+    const alertKey = `${patientId}:${expiryDate}`;
+    setDismissedPtuAlerts((prev) => {
+      const next = { ...prev, [alertKey]: todayKey };
+      try {
+        localStorage.setItem(STORAGE_DISMISSED_PTU_ALERTS_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  // Trigger at most one native device notification per patient/day if permission was granted
+  useEffect(() => {
+    if (
+      activePtuAlerts.length === 0 ||
+      typeof window === 'undefined' ||
+      !('Notification' in window) ||
+      Notification.permission !== 'granted'
+    ) {
+      return;
+    }
+
+    const notifiedMap = readAlertDateMap(STORAGE_NOTIFIED_PTU_ALERTS_KEY);
+    let updated = false;
+
+    for (const { patient, status } of activePtuAlerts) {
+      const alertKey = `${patient.id}:${status.expiryDate}`;
+      if (notifiedMap[alertKey] === todayKey) continue;
+
+      try {
+        new Notification(`Caducidad de PTU · ${patient.name}`, {
+          body: `${status.shortLabel} (caduca el ${status.formattedExpiryDate}).`,
+          tag: `ptu-expiry-${patient.id}`,
+        });
+        notifiedMap[alertKey] = todayKey;
+        updated = true;
+      } catch {
+        // Some mobile browsers require ServiceWorkerRegistration.showNotification
+      }
+    }
+
+    if (updated) {
+      try {
+        localStorage.setItem(STORAGE_NOTIFIED_PTU_ALERTS_KEY, JSON.stringify(notifiedMap));
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  }, [activePtuAlerts, todayKey]);
+
   const liveEditingMedication = useMemo(() => {
     if (!medFormSheet.medication) return null;
     return (
@@ -673,6 +780,100 @@ export default function App() {
             </div>
           ) : (
             <>
+              {/* Active PTU Expiry Alert Banner */}
+              {visiblePtuAlerts.length > 0 && (
+                <section
+                  aria-label="Avisos de caducidad de PTU"
+                  className={`rounded-[16px] border p-3.5 space-y-2.5 ${
+                    visiblePtuAlerts.some(
+                      ({ status }) =>
+                        status.severity === 'expired' || status.severity === 'urgent',
+                    )
+                      ? 'bg-red-50 border-red-200'
+                      : 'bg-amber-50 border-amber-200'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <Bell
+                      className={`w-4 h-4 shrink-0 ${
+                        visiblePtuAlerts.some(
+                          ({ status }) =>
+                            status.severity === 'expired' || status.severity === 'urgent',
+                        )
+                          ? 'text-[#DC2626]'
+                          : 'text-[#B45309]'
+                      }`}
+                    />
+                    <p
+                      className={`text-xs font-extrabold ${
+                        visiblePtuAlerts.some(
+                          ({ status }) =>
+                            status.severity === 'expired' || status.severity === 'urgent',
+                        )
+                          ? 'text-[#DC2626]'
+                          : 'text-[#B45309]'
+                      }`}
+                    >
+                      {visiblePtuAlerts.length === 1
+                        ? 'Aviso de caducidad de PTU'
+                        : `${visiblePtuAlerts.length} avisos de caducidad de PTU`}
+                    </p>
+                  </div>
+
+                  <div className="space-y-2">
+                    {visiblePtuAlerts.map(({ patient, status }) => {
+                      const urgent =
+                        status.severity === 'expired' || status.severity === 'urgent';
+                      return (
+                        <div
+                          key={patient.id}
+                          className="rounded-xl bg-white/90 border border-white px-3 py-2.5 flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-extrabold text-[#0F172A] truncate">
+                              {patient.name}
+                            </p>
+                            <p
+                              className={`text-xs font-bold tabular-nums ${
+                                urgent ? 'text-[#DC2626]' : 'text-[#B45309]'
+                              }`}
+                            >
+                              {status.shortLabel}
+                            </p>
+                            <p className="text-[11px] text-[#64748B] tabular-nums">
+                              Caducidad: {status.formattedExpiryDate}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setPatientModal({ open: true, patient })}
+                              className={`min-h-[38px] px-3 rounded-lg text-xs font-bold text-white ${
+                                urgent ? 'bg-[#DC2626]' : 'bg-[#D97706]'
+                              }`}
+                            >
+                              Actualizar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleDismissPtuAlertToday(patient.id, status.expiryDate)
+                              }
+                              aria-label={`Posponer aviso de ${patient.name} hasta mañana`}
+                              title="Ocultar hoy"
+                              className="min-h-[38px] min-w-[38px] rounded-lg border border-[#E2E8F0] bg-white text-[#64748B] flex items-center justify-center"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
               {activeTab === 'botiquin' && (
                 <BotiquinView
                   patients={groupState?.patients ?? []}
@@ -781,6 +982,15 @@ export default function App() {
                     {item.id === 'farmacia' && totalPharmacyPending > 0 && (
                       <span className="absolute top-1.5 right-3 min-w-[22px] h-[22px] px-1 rounded-full bg-[#DC2626] text-white text-[11px] font-extrabold flex items-center justify-center tabular-nums">
                         {totalPharmacyPending}
+                      </span>
+                    )}
+                    {item.id === 'pacientes' && activePtuAlerts.length > 0 && (
+                      <span
+                        className={`absolute top-1.5 right-3 min-w-[22px] h-[22px] px-1 rounded-full text-white text-[11px] font-extrabold flex items-center justify-center tabular-nums ${
+                          hasUrgentPtuAlert ? 'bg-[#DC2626]' : 'bg-[#D97706]'
+                        }`}
+                      >
+                        {activePtuAlerts.length}
                       </span>
                     )}
                   </button>

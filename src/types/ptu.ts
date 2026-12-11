@@ -42,6 +42,9 @@ export interface Patient {
   healthCardUrl: string | null;
   healthCardMime: string | null;
   healthCardFilename: string | null;
+  ptuExpiryDate: string | null;
+  ptuAlertEnabled: boolean;
+  ptuAlertDaysBefore: number;
   createdAt: string;
 }
 

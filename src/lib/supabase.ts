@@ -283,9 +283,85 @@ function resolveMinStockUnits(
   return num;
 }
 
+interface LocalPtuExpiryEntry {
+  ptuExpiryDate: string | null;
+  ptuAlertEnabled: boolean;
+  ptuAlertDaysBefore: number;
+}
+
+const LOCAL_PTU_EXPIRY_STORAGE_KEY = 'mi_ptu_patient_ptu_expiry_v1';
+
+function readLocalPtuExpiryMap(): Record<string, LocalPtuExpiryEntry> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(LOCAL_PTU_EXPIRY_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, LocalPtuExpiryEntry>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalPtuExpiryEntry(patientId: string, entry: LocalPtuExpiryEntry): void {
+  if (typeof window === 'undefined' || !patientId) return;
+  try {
+    const map = readLocalPtuExpiryMap();
+    map[patientId] = entry;
+    window.localStorage.setItem(LOCAL_PTU_EXPIRY_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
+function removeLocalPtuExpiryEntry(patientId: string): void {
+  if (typeof window === 'undefined' || !patientId) return;
+  try {
+    const map = readLocalPtuExpiryMap();
+    if (patientId in map) {
+      delete map[patientId];
+      window.localStorage.setItem(LOCAL_PTU_EXPIRY_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function normalizeAlertDaysBefore(value: unknown): number {
+  const num = Math.round(Number(value));
+  if (!Number.isFinite(num) || num < 1) return 15;
+  return Math.min(365, num);
+}
+
+function isMissingPtuColumnError(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  if (error.code === 'PGRST204' || error.code === '42703') return true;
+  const msg = String(error.message || '');
+  return /ptu_expiry_date|ptu_alert_enabled|ptu_alert_days_before/i.test(msg);
+}
+
 function mapSupabasePatient(row: Record<string, unknown>): Patient {
+  const id = String(row.id);
+  const hasDbPtuColumns =
+    'ptu_expiry_date' in row || 'ptu_alert_enabled' in row || 'ptu_alert_days_before' in row;
+  const localFallback = hasDbPtuColumns ? null : readLocalPtuExpiryMap()[id] ?? null;
+
+  const ptuExpiryDate = hasDbPtuColumns
+    ? row.ptu_expiry_date
+      ? String(row.ptu_expiry_date)
+      : null
+    : localFallback?.ptuExpiryDate ?? null;
+
+  const ptuAlertEnabled = hasDbPtuColumns
+    ? Boolean(row.ptu_alert_enabled) && Boolean(ptuExpiryDate)
+    : Boolean(localFallback?.ptuAlertEnabled) && Boolean(ptuExpiryDate);
+
+  const ptuAlertDaysBefore = hasDbPtuColumns
+    ? normalizeAlertDaysBefore(row.ptu_alert_days_before)
+    : normalizeAlertDaysBefore(localFallback?.ptuAlertDaysBefore);
+
   return {
-    id: String(row.id),
+    id,
     familyGroupId: String(row.family_group_id),
     name: String(row.name || ''),
     birthDate: row.birth_date ? String(row.birth_date) : null,
@@ -294,6 +370,9 @@ function mapSupabasePatient(row: Record<string, unknown>): Patient {
     healthCardUrl: null,
     healthCardMime: null,
     healthCardFilename: null,
+    ptuExpiryDate,
+    ptuAlertEnabled,
+    ptuAlertDaysBefore,
     createdAt: String(row.created_at || new Date().toISOString()),
   };
 }
@@ -935,21 +1014,55 @@ async function handleDirectSupabaseRequest(
     const createPatientMatch = /^\/api\/groups\/([^/]+)\/patients$/.exec(path);
     if (createPatientMatch && method === 'POST') {
       const groupId = createPatientMatch[1];
-      const { data: pat, error } = await supabase
+      const ptuExpiryDate = normalizeIsoDate(bodyObj.ptuExpiryDate);
+      const ptuAlertEnabled = Boolean(bodyObj.ptuAlertEnabled) && Boolean(ptuExpiryDate);
+      const ptuAlertDaysBefore = normalizeAlertDaysBefore(bodyObj.ptuAlertDaysBefore);
+
+      const baseInsertPayload = {
+        family_group_id: groupId,
+        name: String(bodyObj.name || '').trim(),
+        birth_date: normalizeIsoDate(bodyObj.birthDate),
+        health_card_cip: bodyObj.cipCode
+          ? String(bodyObj.cipCode).trim().toUpperCase()
+          : null,
+      };
+
+      let { data: pat, error } = await supabase
         .from('patients')
         .insert({
-          family_group_id: groupId,
-          name: String(bodyObj.name || '').trim(),
-          birth_date: normalizeIsoDate(bodyObj.birthDate),
-          health_card_cip: bodyObj.cipCode
-            ? String(bodyObj.cipCode).trim().toUpperCase()
-            : null,
+          ...baseInsertPayload,
+          ptu_expiry_date: ptuExpiryDate,
+          ptu_alert_enabled: ptuAlertEnabled,
+          ptu_alert_days_before: ptuAlertDaysBefore,
         })
         .select('*')
         .single();
+
+      let usedLocalPtuFallback = false;
+      if (error && isMissingPtuColumnError(error)) {
+        usedLocalPtuFallback = true;
+        const retry = await supabase
+          .from('patients')
+          .insert(baseInsertPayload)
+          .select('*')
+          .single();
+        pat = retry.data;
+        error = retry.error;
+      }
+
       if (error || !pat) {
         return jsonResponse({ error: error?.message || 'No se pudo crear el paciente.' }, 500);
       }
+
+      const patId = String((pat as Record<string, unknown>).id);
+      if (usedLocalPtuFallback) {
+        writeLocalPtuExpiryEntry(patId, {
+          ptuExpiryDate,
+          ptuAlertEnabled,
+          ptuAlertDaysBefore,
+        });
+      }
+
       return jsonResponse({ patient: mapSupabasePatient(pat as Record<string, unknown>) }, 201);
     }
 
@@ -958,22 +1071,65 @@ async function handleDirectSupabaseRequest(
     if (patientMatch) {
       const patientId = patientMatch[1];
       if (method === 'PATCH') {
-        const { data: pat, error } = await supabase
+        const hasPtuPayload =
+          'ptuExpiryDate' in bodyObj ||
+          'ptuAlertEnabled' in bodyObj ||
+          'ptuAlertDaysBefore' in bodyObj;
+
+        const ptuExpiryDate = normalizeIsoDate(bodyObj.ptuExpiryDate);
+        const ptuAlertEnabled = Boolean(bodyObj.ptuAlertEnabled) && Boolean(ptuExpiryDate);
+        const ptuAlertDaysBefore = normalizeAlertDaysBefore(bodyObj.ptuAlertDaysBefore);
+
+        const baseUpdatePayload = {
+          name: String(bodyObj.name || '').trim(),
+          birth_date: normalizeIsoDate(bodyObj.birthDate),
+          health_card_cip: bodyObj.cipCode
+            ? String(bodyObj.cipCode).trim().toUpperCase()
+            : null,
+          updated_at: new Date().toISOString(),
+        };
+
+        const fullUpdatePayload = hasPtuPayload
+          ? {
+              ...baseUpdatePayload,
+              ptu_expiry_date: ptuExpiryDate,
+              ptu_alert_enabled: ptuAlertEnabled,
+              ptu_alert_days_before: ptuAlertDaysBefore,
+            }
+          : baseUpdatePayload;
+
+        let { data: pat, error } = await supabase
           .from('patients')
-          .update({
-            name: String(bodyObj.name || '').trim(),
-            birth_date: normalizeIsoDate(bodyObj.birthDate),
-            health_card_cip: bodyObj.cipCode
-              ? String(bodyObj.cipCode).trim().toUpperCase()
-              : null,
-            updated_at: new Date().toISOString(),
-          })
+          .update(fullUpdatePayload)
           .eq('id', patientId)
           .select('*')
           .single();
+
+        let usedLocalPtuFallback = false;
+        if (error && hasPtuPayload && isMissingPtuColumnError(error)) {
+          usedLocalPtuFallback = true;
+          const retry = await supabase
+            .from('patients')
+            .update(baseUpdatePayload)
+            .eq('id', patientId)
+            .select('*')
+            .single();
+          pat = retry.data;
+          error = retry.error;
+        }
+
         if (error || !pat) {
           return jsonResponse({ error: error?.message || 'No se pudo actualizar paciente.' }, 500);
         }
+
+        if (hasPtuPayload && usedLocalPtuFallback) {
+          writeLocalPtuExpiryEntry(patientId, {
+            ptuExpiryDate,
+            ptuAlertEnabled,
+            ptuAlertDaysBefore,
+          });
+        }
+
         return jsonResponse({ patient: mapSupabasePatient(pat as Record<string, unknown>) });
       }
       if (method === 'DELETE') {
@@ -981,6 +1137,7 @@ async function handleDirectSupabaseRequest(
         if (error) {
           return jsonResponse({ error: error.message || 'No se pudo eliminar el paciente.' }, 500);
         }
+        removeLocalPtuExpiryEntry(patientId);
         return jsonResponse({ ok: true });
       }
     }
