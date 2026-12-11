@@ -10,16 +10,33 @@ export async function compressFileIfImage(
   maxDimension = 1280,
   quality = 0.82,
 ): Promise<File> {
-  if (!file.type.startsWith('image/') || file.type === 'image/gif') {
+  const lowerName = (file.name || '').toLowerCase();
+  const isPdf = file.type === 'application/pdf' || lowerName.endsWith('.pdf');
+  const isImage =
+    !isPdf &&
+    ((file.type.startsWith('image/') && file.type !== 'image/gif') ||
+      /\.(jpe?g|png|webp|heic|heif|bmp)$/i.test(lowerName));
+
+  if (!isImage) {
     return file;
   }
 
   return new Promise((resolve) => {
+    let settled = false;
     const img = new Image();
     const url = URL.createObjectURL(file);
 
-    img.onload = () => {
+    const finish = (result: File) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       URL.revokeObjectURL(url);
+      resolve(result);
+    };
+
+    const timer = window.setTimeout(() => finish(file), 6000);
+
+    img.onload = () => {
       let { width, height } = img;
       if (width > maxDimension || height > maxDimension) {
         if (width >= height) {
@@ -36,7 +53,7 @@ export async function compressFileIfImage(
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
-        resolve(file);
+        finish(file);
         return;
       }
       ctx.fillStyle = '#FFFFFF';
@@ -46,21 +63,18 @@ export async function compressFileIfImage(
       canvas.toBlob(
         (blob) => {
           if (!blob) {
-            resolve(file);
+            finish(file);
             return;
           }
-          const baseName = file.name.replace(/\.[^.]+$/, '');
-          resolve(new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' }));
+          const baseName = file.name.replace(/\.[^.]+$/, '') || 'documento';
+          finish(new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' }));
         },
         'image/jpeg',
         quality,
       );
     };
 
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      resolve(file);
-    };
+    img.onerror = () => finish(file);
 
     img.src = url;
   });

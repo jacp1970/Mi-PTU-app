@@ -942,13 +942,31 @@ app.get('/api/cima/:cn', requireAuth, async (req: AuthRequest, res: Response) =>
 function resolveUploadedMimeType(file: Express.Multer.File): string {
   const rawMime = (file.mimetype || '').toLowerCase().trim();
   const ext = path.extname(file.originalname || '').toLowerCase();
+  const pdfProbe = file.buffer.subarray(0, Math.min(file.buffer.length, 1024));
 
   if (
     rawMime === 'application/pdf' ||
     ext === '.pdf' ||
-    file.buffer.subarray(0, 5).toString('ascii') === '%PDF-'
+    pdfProbe.includes(Buffer.from('%PDF-'))
   ) {
     return 'application/pdf';
+  }
+  if (
+    file.buffer.length >= 3 &&
+    file.buffer[0] === 0xff &&
+    file.buffer[1] === 0xd8 &&
+    file.buffer[2] === 0xff
+  ) {
+    return 'image/jpeg';
+  }
+  if (
+    file.buffer.length >= 8 &&
+    file.buffer[0] === 0x89 &&
+    file.buffer[1] === 0x50 &&
+    file.buffer[2] === 0x4e &&
+    file.buffer[3] === 0x47
+  ) {
+    return 'image/png';
   }
   if (rawMime === 'image/png' || ext === '.png') return 'image/png';
   if (rawMime === 'image/webp' || ext === '.webp') return 'image/webp';

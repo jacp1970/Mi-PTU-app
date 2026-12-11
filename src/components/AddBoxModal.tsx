@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { ArrowLeft, Calendar, Loader2, PackagePlus, QrCode } from 'lucide-react';
+import { ArrowLeft, Calendar, CalendarClock, Loader2, PackagePlus, QrCode } from 'lucide-react';
+import { parseLocalDateOnly } from '../lib/ptuExpiry';
 import { authFetch } from '../lib/supabase';
 import type { Medication } from '../types/ptu';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
@@ -8,20 +9,39 @@ interface AddBoxModalProps {
   medication: Medication;
   initialBatchCode?: string;
   initialExpiryDate?: string;
+  fromPharmacy?: boolean;
   onSaved: () => void;
   onClose: () => void;
+}
+
+function getInitialNextPickupDate(medication: Medication, fromPharmacy: boolean): string {
+  const existing = medication.nextPickupDate?.trim() || '';
+  if (!existing) return '';
+  if (!fromPharmacy) return existing;
+
+  // When marking a medication as picked up in Pharmacy, clear an already-due/past date
+  // so it doesn't stay stuck in the pharmacy list unless a new official date is entered.
+  const parsed = parseLocalDateOnly(existing);
+  if (!parsed) return '';
+  const now = new Date();
+  const todayLocal = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return parsed.getTime() > todayLocal.getTime() ? existing : '';
 }
 
 export const AddBoxModal: React.FC<AddBoxModalProps> = ({
   medication,
   initialBatchCode = '',
   initialExpiryDate = '',
+  fromPharmacy = false,
   onSaved,
   onClose,
 }) => {
   const [batchCode, setBatchCode] = useState(initialBatchCode);
   const [expiryDate, setExpiryDate] = useState(initialExpiryDate);
   const [initialUnits, setInitialUnits] = useState(String(medication.unitsPerBox || 30));
+  const [nextPickupDate, setNextPickupDate] = useState(() =>
+    getInitialNextPickupDate(medication, fromPharmacy),
+  );
   const [showScanner, setShowScanner] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -49,6 +69,7 @@ export const AddBoxModal: React.FC<AddBoxModalProps> = ({
             `LOTE-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}`,
           expiryDate,
           initialUnits: unitsNum,
+          nextPickupDate: nextPickupDate.trim() || null,
         }),
       });
       if (!res.ok) {
@@ -79,7 +100,9 @@ export const AddBoxModal: React.FC<AddBoxModalProps> = ({
               <ArrowLeft className="w-5 h-5" />
               <span>Volver</span>
             </button>
-            <h3 className="text-base font-bold text-[#0F172A] truncate">Añadir caja</h3>
+            <h3 className="text-base font-bold text-[#0F172A] truncate">
+              {fromPharmacy ? 'Recogido en farmacia' : 'Añadir caja'}
+            </h3>
             <div className="w-14" />
           </div>
 
@@ -140,6 +163,34 @@ export const AddBoxModal: React.FC<AddBoxModalProps> = ({
                 placeholder="Ej. L2409A"
                 className="w-full min-h-[48px] rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-3.5 text-sm font-mono-code text-[#0F172A] focus:bg-white focus:border-[#0284C7] focus:outline-none"
               />
+            </div>
+
+            <div className="rounded-2xl bg-[#F0F9FF] border border-[#BAE6FD] p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-bold text-[#0F172A] inline-flex items-center gap-1.5">
+                  <CalendarClock className="w-4 h-4 text-[#0284C7] shrink-0" />
+                  <span>Nueva fecha disponible en farmacia</span>
+                </label>
+                {nextPickupDate && (
+                  <button
+                    type="button"
+                    onClick={() => setNextPickupDate('')}
+                    className="text-xs font-bold text-[#64748B] hover:text-[#DC2626] px-1 shrink-0"
+                  >
+                    Quitar
+                  </button>
+                )}
+              </div>
+              <input
+                type="date"
+                value={nextPickupDate}
+                onChange={(e) => setNextPickupDate(e.target.value)}
+                className="w-full min-h-[46px] rounded-xl border border-[#BAE6FD] bg-white px-3 text-sm tabular-nums text-[#0F172A] focus:border-[#0284C7] focus:outline-none"
+              />
+              <p className="text-[11px] text-[#64748B] leading-snug">
+                Opcional. Anota la próxima fecha oficial si te la han indicado en la farmacia o
+                déjalo vacío.
+              </p>
             </div>
 
             {error && (

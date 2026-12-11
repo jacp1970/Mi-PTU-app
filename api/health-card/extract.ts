@@ -23,7 +23,7 @@ const HEIF_BRANDS = new Set([
   'heis',
 ]);
 
-const DEFAULT_MODELS = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
+const DEFAULT_MODELS = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -36,14 +36,8 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 function detectMimeTypeFromBuffer(buffer: Buffer, fileName: string, declaredType: string): string {
-  if (
-    buffer.length >= 5 &&
-    buffer[0] === 0x25 &&
-    buffer[1] === 0x50 &&
-    buffer[2] === 0x44 &&
-    buffer[3] === 0x46 &&
-    buffer[4] === 0x2d
-  ) {
+  const pdfProbe = buffer.subarray(0, Math.min(buffer.length, 1024));
+  if (pdfProbe.includes(Buffer.from('%PDF-'))) {
     return 'application/pdf';
   }
 
@@ -78,19 +72,18 @@ function detectMimeTypeFromBuffer(buffer: Buffer, fileName: string, declaredType
     if (HEIF_BRANDS.has(brand)) {
       return brand.startsWith('heic') || brand.startsWith('heix') ? 'image/heic' : 'image/heif';
     }
-    const normalizedDeclared = declaredType.trim().toLowerCase();
-    const normalizedName = fileName.trim().toLowerCase();
-    if (
-      normalizedDeclared === 'image/heic' ||
-      normalizedDeclared === 'image/heif' ||
-      normalizedName.endsWith('.heic') ||
-      normalizedName.endsWith('.heif')
-    ) {
-      return normalizedDeclared === 'image/heif' || normalizedName.endsWith('.heif')
-        ? 'image/heif'
-        : 'image/heic';
-    }
   }
+
+  const normalizedDeclared = declaredType.trim().toLowerCase();
+  const normalizedName = fileName.trim().toLowerCase();
+  if (normalizedDeclared === 'image/jpg') return 'image/jpeg';
+  if (ALLOWED_MIME_TYPES.has(normalizedDeclared)) return normalizedDeclared;
+  if (normalizedName.endsWith('.pdf')) return 'application/pdf';
+  if (normalizedName.endsWith('.jpg') || normalizedName.endsWith('.jpeg')) return 'image/jpeg';
+  if (normalizedName.endsWith('.png')) return 'image/png';
+  if (normalizedName.endsWith('.webp')) return 'image/webp';
+  if (normalizedName.endsWith('.heic')) return 'image/heic';
+  if (normalizedName.endsWith('.heif')) return 'image/heif';
 
   return '';
 }
@@ -217,9 +210,12 @@ async function callGeminiJson<T>(params: {
     : [...DEFAULT_MODELS];
 
   let lastError: unknown;
+  let lastParsed: T | null = null;
+  let hadValidResponse = false;
 
-  for (const modelName of modelsToTry) {
-    for (let attempt = 1; attempt <= 2; attempt++) {
+  for (let round = 1; round <= 2; round++) {
+    for (const modelName of modelsToTry) {
+      const useSchema = round === 1;
       try {
         const response = await withTimeout(
           ai.models.generateContent({
@@ -238,30 +234,38 @@ async function callGeminiJson<T>(params: {
             config: {
               systemInstruction: params.systemInstruction,
               responseMimeType: 'application/json',
-              responseSchema: params.responseSchema,
+              ...(useSchema ? { responseSchema: params.responseSchema } : {}),
               ...(modelName === 'gemini-4-hydrogen'
                 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
                 : {}),
             },
           }),
-          25_000,
+          26_000,
         );
 
         const text = cleanJsonString(response.text ?? '{}');
-        return JSON.parse(text) as T;
+        const parsed = JSON.parse(text) as T;
+        lastParsed = parsed;
+        hadValidResponse = true;
+        const asCard = parsed as Partial<ExtractedHealthCardResult>;
+        if (String(asCard?.cipCode || '').trim() || String(asCard?.name || '').trim()) {
+          return parsed;
+        }
       } catch (err) {
         lastError = err;
         console.warn(
-          `[Vercel Health Card OCR] Intento ${attempt} con ${modelName} falló:`,
+          `[Vercel Health Card OCR] Ronda ${round} con ${modelName} falló:`,
           err instanceof Error ? err.message : err,
         );
         if (isTransientGeminiError(err)) {
-          await new Promise((r) => setTimeout(r, attempt * 500));
-          continue;
+          await new Promise((r) => setTimeout(r, round * 500));
         }
-        break;
       }
     }
+  }
+
+  if (hadValidResponse && lastParsed !== null) {
+    return lastParsed;
   }
 
   throw lastError ?? new Error('No se pudo analizar la tarjeta sanitaria.');

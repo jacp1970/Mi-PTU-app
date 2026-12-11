@@ -53,6 +53,7 @@ create table if not exists public.medications (
   stock_base double precision not null default 0,
   stock_reference_at timestamptz not null default now(),
   units_per_box double precision not null default 30,
+  next_pickup_date date,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );

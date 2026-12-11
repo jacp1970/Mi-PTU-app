@@ -471,6 +471,7 @@ function mapSupabaseMedication(
       row.stock_reference_at || row.created_at || new Date().toISOString(),
     ),
     unitsPerBox: Number(row.units_per_box) || 30,
+    nextPickupDate: row.next_pickup_date ? normalizeIsoDate(String(row.next_pickup_date).slice(0, 10)) : null,
     createdAt: String(row.created_at || new Date().toISOString()),
     boxes: sortBoxesFEFO(boxes),
   };
@@ -1336,6 +1337,7 @@ async function handleDirectSupabaseRequest(
           stock_base: initialStock,
           stock_reference_at: nowIso,
           units_per_box: Number(bodyObj.unitsPerBox) || 30,
+          next_pickup_date: normalizeIsoDate(bodyObj.nextPickupDate ?? bodyObj.next_pickup_date),
         })
         .select('*')
         .single();
@@ -1410,6 +1412,7 @@ async function handleDirectSupabaseRequest(
         stock_base: 0,
         stock_reference_at: nowIso,
         units_per_box: Number(item.unitsPerBox) || 30,
+        next_pickup_date: normalizeIsoDate(item.next_pickup_date ?? item.nextPickupDate),
       }));
 
       const { data: inserted, error } = await supabase
@@ -1506,6 +1509,10 @@ async function handleDirectSupabaseRequest(
             min_stock: nextMinStock,
             units_per_box:
               bodyObj.unitsPerBox !== undefined ? Number(bodyObj.unitsPerBox) : medRow.units_per_box,
+            next_pickup_date:
+              'nextPickupDate' in bodyObj || 'next_pickup_date' in bodyObj
+                ? normalizeIsoDate(bodyObj.nextPickupDate ?? bodyObj.next_pickup_date)
+                : medRow.next_pickup_date ?? null,
             stock_base: nextStockBase,
             stock_reference_at: nowIso,
             updated_at: nowIso,
@@ -1623,13 +1630,22 @@ async function handleDirectSupabaseRequest(
 
       const nextStockBase = roundUnits((Number(medRow.stock_base) || 0) + initialUnits);
       const nowIso = new Date().toISOString();
+      const hasPickupUpdate =
+        'nextPickupDate' in bodyObj || 'next_pickup_date' in bodyObj;
+      const medUpdatePayload: Record<string, unknown> = {
+        stock_base: nextStockBase,
+        stock_reference_at: nowIso,
+        updated_at: nowIso,
+      };
+      if (hasPickupUpdate) {
+        medUpdatePayload.next_pickup_date = normalizeIsoDate(
+          bodyObj.nextPickupDate ?? bodyObj.next_pickup_date,
+        );
+      }
+
       const { error: updErr } = await supabase
         .from('medications')
-        .update({
-          stock_base: nextStockBase,
-          stock_reference_at: nowIso,
-          updated_at: nowIso,
-        })
+        .update(medUpdatePayload)
         .eq('id', medId);
 
       if (updErr) {

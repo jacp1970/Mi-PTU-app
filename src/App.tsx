@@ -29,6 +29,7 @@ import {
   getTodayLocalKey,
   type PtuExpiryStatus,
 } from './lib/ptuExpiry';
+import { getMedicationPickupState } from './lib/pickupStatus';
 import { computeLiveMedicationState } from './lib/stockMath';
 import { useRealtimeGroup } from './hooks/useRealtimeGroup';
 import type {
@@ -149,6 +150,7 @@ export default function App() {
     medication: Medication;
     batchCode?: string;
     expiryDate?: string;
+    fromPharmacy?: boolean;
   } | null>(null);
   const [patientModal, setPatientModal] = useState<{ open: boolean; patient: Patient | null }>({
     open: false,
@@ -462,9 +464,10 @@ export default function App() {
 
   const totalPharmacyPending = useMemo(() => {
     if (!groupState) return 0;
-    return groupState.medications.filter(
-      (m) => computeLiveMedicationState(m, nowTick).needsPurchase,
-    ).length;
+    return groupState.medications.filter((m) => {
+      const live = computeLiveMedicationState(m, nowTick);
+      return getMedicationPickupState(m, live, nowTick).shouldShowInPharmacy;
+    }).length;
   }, [groupState, nowTick]);
 
   const [dismissedPtuAlerts, setDismissedPtuAlerts] = useState<Record<string, string>>(() =>
@@ -936,7 +939,7 @@ export default function App() {
                   onSelectPatient={setSelectedPatientId}
                   onEditPatient={(p) => setPatientModal({ open: true, patient: p })}
                   onAddPatient={() => setPatientModal({ open: true, patient: null })}
-                  onOpenAddBox={(med) => setAddBoxSheet({ medication: med })}
+                  onOpenAddBox={(med) => setAddBoxSheet({ medication: med, fromPharmacy: true })}
                   onRefresh={() => {
                     if (activeGroupId) void loadGroupDetail(activeGroupId);
                   }}
@@ -1200,6 +1203,7 @@ export default function App() {
             medication={liveAddBoxMedication}
             initialBatchCode={addBoxSheet.batchCode}
             initialExpiryDate={addBoxSheet.expiryDate}
+            fromPharmacy={addBoxSheet.fromPharmacy}
             onSaved={() => {
               if (activeGroupId) void loadGroupDetail(activeGroupId);
             }}

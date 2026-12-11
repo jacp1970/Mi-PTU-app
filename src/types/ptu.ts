@@ -73,6 +73,7 @@ export interface Medication {
   stockBase: number;
   referenceTimestamp: string;
   unitsPerBox: number;
+  nextPickupDate: string | null;
   createdAt: string;
   boxes: MedicationBox[];
 }
@@ -111,6 +112,7 @@ export interface ExtractedPtuMedication {
   scheduleTimes: ScheduleTime[];
   unitsPerBox: number;
   minStock: number;
+  next_pickup_date?: string | null;
 }
 
 export type AppTab = 'botiquin' | 'farmacia' | 'pacientes' | 'familia';

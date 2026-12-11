@@ -63,12 +63,23 @@ export const PtuImportSheet: React.FC<PtuImportSheetProps> = ({
         body: formData,
       });
 
-      const data = (await res.json().catch(() => ({}))) as {
+      const rawText = await res.text();
+      let data: {
         patientNameHint?: string;
         cipHint?: string;
         medications?: ExtractedPtuMedication[];
         error?: string;
-      };
+      } = {};
+      let parsedJsonOk = false;
+
+      if (rawText.trim()) {
+        try {
+          data = JSON.parse(rawText) as typeof data;
+          parsedJsonOk = true;
+        } catch {
+          parsedJsonOk = false;
+        }
+      }
 
       if (!res.ok) {
         if (res.status === 413) {
@@ -78,6 +89,12 @@ export const PtuImportSheet: React.FC<PtuImportSheetProps> = ({
         }
         throw new Error(
           data.error || `El servidor devolvió un error al analizar el PTU (código ${res.status}).`,
+        );
+      }
+
+      if (!parsedJsonOk) {
+        throw new Error(
+          'El servidor de lectura de PTU devolvió una respuesta no válida. Comprueba que las rutas /api estén activas en el despliegue.',
         );
       }
 
@@ -129,6 +146,7 @@ export const PtuImportSheet: React.FC<PtuImportSheetProps> = ({
         scheduleTimes: [{ time: '09:00', dose: 1 }],
         unitsPerBox: 30,
         minStock: 10,
+        next_pickup_date: null,
       },
     ]);
   };
@@ -414,6 +432,33 @@ export const PtuImportSheet: React.FC<PtuImportSheetProps> = ({
                       <option value="auto">Automático (PTU)</option>
                       <option value="manual">Manual</option>
                     </select>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-semibold text-[#0F172A]">
+                        Disponible en farmacia desde (opcional)
+                      </label>
+                      {med.next_pickup_date && (
+                        <button
+                          type="button"
+                          onClick={() => updateReviewMed(idx, { next_pickup_date: null })}
+                          className="text-[11px] font-bold text-[#64748B] hover:text-[#DC2626] px-1"
+                        >
+                          Quitar
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="date"
+                      value={med.next_pickup_date ?? ''}
+                      onChange={(e) =>
+                        updateReviewMed(idx, {
+                          next_pickup_date: e.target.value.trim() || null,
+                        })
+                      }
+                      className="w-full min-h-[44px] rounded-xl border border-[#E2E8F0] bg-white px-3 text-sm tabular-nums text-[#0F172A]"
+                    />
                   </div>
 
                   <div className="space-y-2">

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Clock, Loader2, Plus, Search, Trash2 } from 'lucide-react';
+import { ArrowLeft, Calendar, Clock, Loader2, Plus, Search, Trash2 } from 'lucide-react';
 import { authFetch } from '../lib/supabase';
 import { computeLiveMedicationState } from '../lib/stockMath';
 import type { CimaMedication, Medication, Patient, ScheduleTime } from '../types/ptu';
@@ -62,6 +62,7 @@ export const MedicationFormModal: React.FC<MedicationFormModalProps> = ({
   const [unitsPerBox, setUnitsPerBox] = useState(
     String(medication?.unitsPerBox ?? prefill?.unitsPerBox ?? 30),
   );
+  const [nextPickupDate, setNextPickupDate] = useState(medication?.nextPickupDate ?? '');
 
   // Initial box fields (when creating)
   const [addInitialBox, setAddInitialBox] = useState(!isEditing && !!prefill?.expiryDate);
@@ -234,6 +235,7 @@ export const MedicationFormModal: React.FC<MedicationFormModalProps> = ({
         minStock: Math.max(0, Number(minStock) || 0),
         minStockType,
         unitsPerBox: Math.max(1, Number(unitsPerBox) || 30),
+        nextPickupDate: nextPickupDate.trim() || null,
       };
 
       if (!isEditing && addInitialBox) {
@@ -612,6 +614,37 @@ export const MedicationFormModal: React.FC<MedicationFormModalProps> = ({
                   <option value="days">Días</option>
                 </select>
               </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="text-xs font-semibold text-[#0F172A]">
+                  Disponible en farmacia desde{' '}
+                  <span className="font-normal text-[#64748B]">(opcional)</span>
+                </label>
+                {nextPickupDate && (
+                  <button
+                    type="button"
+                    onClick={() => setNextPickupDate('')}
+                    className="text-xs font-bold text-[#64748B] hover:text-[#DC2626] px-1"
+                  >
+                    Quitar fecha
+                  </button>
+                )}
+              </div>
+              <div className="relative">
+                <Calendar className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="date"
+                  value={nextPickupDate}
+                  onChange={(e) => setNextPickupDate(e.target.value)}
+                  className="w-full min-h-[48px] rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] pl-10 pr-3.5 text-sm tabular-nums text-[#0F172A] focus:bg-white focus:border-[#0284C7] focus:outline-none"
+                />
+              </div>
+              <p className="mt-1 text-xs text-[#64748B]">
+                Fecha oficial de próxima dispensación en receta electrónica. Déjalo vacío si no
+                aplica.
+              </p>
             </div>
           </div>
 

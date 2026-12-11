@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, Bell, CalendarClock, CreditCard, Edit3, Plus } from 'lucide-react';
+import { getMedicationPickupState } from '../lib/pickupStatus';
 import { getPtuExpiryStatus } from '../lib/ptuExpiry';
 import { computeLiveMedicationState } from '../lib/stockMath';
 import type { Medication, Patient } from '../types/ptu';
@@ -65,9 +66,10 @@ export const PatientsView: React.FC<PatientsViewProps> = ({
         <div className="space-y-3">
           {patients.map((patient) => {
             const meds = medications.filter((m) => m.patientId === patient.id);
-            const pendingCount = meds.filter(
-              (m) => computeLiveMedicationState(m, nowTick).needsPurchase,
-            ).length;
+            const pendingCount = meds.filter((m) => {
+              const live = computeLiveMedicationState(m, nowTick);
+              return getMedicationPickupState(m, live, nowTick).shouldShowInPharmacy;
+            }).length;
             const birthFormatted = formatBirthDate(patient.birthDate);
             const ptuStatus = getPtuExpiryStatus(patient, nowTick);
 
