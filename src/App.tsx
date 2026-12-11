@@ -3,10 +3,10 @@ import {
   AlertTriangle,
   ArrowLeft,
   Bell,
+  CheckCircle2,
   ChevronDown,
   FileUp,
   Loader2,
-  LogOut,
   PackagePlus,
   Plus,
   QrCode,
@@ -40,6 +40,7 @@ import type {
   Patient,
   UserProfile,
 } from './types/ptu';
+import { AccountSheetModal } from './components/AccountSheetModal';
 import { AddBoxModal } from './components/AddBoxModal';
 import { AuthScreen } from './components/AuthScreen';
 import { BarcodeScannerModal, type ScanResultPayload } from './components/BarcodeScannerModal';
@@ -48,7 +49,7 @@ import { FamilyGroupsView } from './components/FamilyGroupsView';
 import { FarmaciaView } from './components/FarmaciaView';
 import { Icon3D, type Icon3DType } from './components/Icon3D';
 import { MedicationFormModal } from './components/MedicationFormModal';
-import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/PWAInstallButton';
 import { PatientFormModal } from './components/PatientFormModal';
 import { PatientsView } from './components/PatientsView';
 import { PtuImportSheet } from './components/PtuImportSheet';
@@ -162,6 +163,8 @@ export default function App() {
   // First-time onboarding group creation
   const [onboardingGroupName, setOnboardingGroupName] = useState('Casa Familia');
   const [creatingFirstGroup, setCreatingFirstGroup] = useState(false);
+  const [accountDeletedNotice, setAccountDeletedNotice] = useState<string | null>(null);
+  const [dataWipedNotice, setDataWipedNotice] = useState<string | null>(null);
 
   // Live clock tick for real-time auto-discount calculations
   const [nowTick, setNowTick] = useState<Date>(() => new Date());
@@ -669,6 +672,7 @@ export default function App() {
         <AuthScreen
           pendingInviteCode={pendingInviteCode}
           pendingInviteGroupName={pendingInviteGroupName}
+          initialNotice={accountDeletedNotice}
         />
         <OfflineIndicator />
       </>
@@ -738,6 +742,26 @@ export default function App() {
 
         {/* Scrollable Single-Column Main Body */}
         <main className="flex-1 px-4 pt-4 pb-40 space-y-4">
+          {/* Confirmation banner after wiping all account data */}
+          {dataWipedNotice && (
+            <div className="rounded-[16px] bg-emerald-50 border border-emerald-200 p-3.5 flex items-start justify-between gap-2.5">
+              <div className="flex items-start gap-2.5">
+                <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+                <p className="text-xs font-semibold text-emerald-900 leading-relaxed">
+                  {dataWipedNotice}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Cerrar aviso"
+                onClick={() => setDataWipedNotice(null)}
+                className="text-emerald-700 p-1 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           {/* Pending Invite Acceptance Banner */}
           {inviteBanner && (
             <div className="rounded-[16px] bg-white border border-[#0D9488] p-4 space-y-3">
@@ -1147,52 +1171,57 @@ export default function App() {
           </div>
         )}
 
-        {/* Profile & Logout Bottom Sheet (always accessible even if dbUser failed to load) */}
+        {/* Profile, Logout & Privacy/Account Deletion Bottom Sheet */}
         {showProfileSheet && supabaseUser && (
-          <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50">
-            <div className="w-full max-w-[430px] rounded-t-3xl bg-white border-t border-[#E2E8F0] p-4 space-y-4 pb-safe">
-              <div className="w-10 h-1.5 bg-[#E2E8F0] rounded-full mx-auto" />
-              <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
-                <button
-                  type="button"
-                  onClick={() => setShowProfileSheet(false)}
-                  className="min-h-[48px] px-2 -ml-2 rounded-xl inline-flex items-center gap-1.5 text-sm font-semibold text-[#0284C7]"
-                >
-                  <ArrowLeft className="w-5 h-5" />
-                  <span>Volver</span>
-                </button>
-                <h3 className="text-base font-bold text-[#0F172A]">Tu cuenta</h3>
-                <div className="w-14" />
-              </div>
-
-              <div className="rounded-2xl bg-[#F8FAFC] border border-[#E2E8F0] p-4 space-y-1">
-                <p className="text-sm font-bold text-[#0F172A]">
-                  {dbUser?.displayName ||
-                    (supabaseUser.user_metadata?.full_name as string | undefined) ||
-                    (supabaseUser.user_metadata?.name as string | undefined) ||
-                    supabaseUser.email?.split('@')[0] ||
-                    'Usuario'}
-                </p>
-                <p className="text-xs text-[#64748B]">
-                  {dbUser?.email || supabaseUser.email || ''}
-                </p>
-              </div>
-
-              <PWAInstallButton />
-
-              <button
-                type="button"
-                onClick={() => {
-                  setShowProfileSheet(false);
-                  void logOut();
-                }}
-                className="w-full min-h-[48px] rounded-xl border border-red-200 bg-red-50 text-[#DC2626] text-sm font-bold inline-flex items-center justify-center gap-2"
-              >
-                <LogOut className="w-4 h-4" />
-                <span>Cerrar sesión</span>
-              </button>
-            </div>
-          </div>
+          <AccountSheetModal
+            displayName={
+              dbUser?.displayName ||
+              (supabaseUser.user_metadata?.full_name as string | undefined) ||
+              (supabaseUser.user_metadata?.name as string | undefined) ||
+              supabaseUser.email?.split('@')[0] ||
+              'Usuario'
+            }
+            email={dbUser?.email || supabaseUser.email || ''}
+            groupCount={groups.length}
+            patientCount={groupState?.patients.length ?? 0}
+            onClose={() => setShowProfileSheet(false)}
+            onLogOut={() => {
+              setShowProfileSheet(false);
+              setAccountDeletedNotice(null);
+              void logOut();
+            }}
+            onDataWiped={() => {
+              setShowProfileSheet(false);
+              setGroups([]);
+              setActiveGroupId(null);
+              setGroupState(null);
+              setSelectedPatientId('');
+              setPendingInviteCode(null);
+              setPendingInviteGroupName(null);
+              setInviteBanner(null);
+              setActiveTab('botiquin');
+              setDataWipedNotice(
+                'Se han borrado todos tus datos almacenados (familias, pacientes, medicamentos, cajas y caché local).',
+              );
+              void loadMeAndGroups();
+            }}
+            onAccountDeleted={() => {
+              setShowProfileSheet(false);
+              setDbUser(null);
+              setGroups([]);
+              setActiveGroupId(null);
+              setGroupState(null);
+              setSelectedPatientId('');
+              setPendingInviteCode(null);
+              setPendingInviteGroupName(null);
+              setInviteBanner(null);
+              setDataWipedNotice(null);
+              setAccountDeletedNotice(
+                'Tu cuenta y todos tus datos han sido eliminados definitivamente.',
+              );
+              setSupabaseUser(null);
+            }}
+          />
         )}
 
         {/* Barcode Scanner Bottom Sheet */}

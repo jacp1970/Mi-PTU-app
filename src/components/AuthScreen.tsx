@@ -11,11 +11,13 @@ import {
 interface AuthScreenProps {
   pendingInviteGroupName: string | null;
   pendingInviteCode: string | null;
+  initialNotice?: string | null;
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   pendingInviteGroupName,
   pendingInviteCode,
+  initialNotice = null,
 }) => {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [displayName, setDisplayName] = useState('');
@@ -25,7 +27,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [resending, setResending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showResendConfirmation, setShowResendConfirmation] = useState(false);
-  const [infoMessage, setInfoMessage] = useState<string | null>(null);
+  const [infoMessage, setInfoMessage] = useState<string | null>(initialNotice);
+
+  useEffect(() => {
+    if (initialNotice) {
+      setInfoMessage(initialNotice);
+    }
+  }, [initialNotice]);
 
   useEffect(() => {
     const searchParams = new URLSearchParams(window.location.search);

@@ -247,6 +247,63 @@ export async function resendConfirmationEmail(email: string, inviteCode?: string
   if (error) throw translateSupabaseAuthError(error.message);
 }
 
+export async function clearAllLocalAppStorage(options?: {
+  includeAuth?: boolean;
+}): Promise<void> {
+  const includeAuth = options?.includeAuth ?? false;
+
+  if (includeAuth && supabase) {
+    try {
+      await supabase.auth.signOut({ scope: 'local' });
+    } catch {
+      // Ignore signOut errors if auth user was already deleted server-side
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    try {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const key = window.localStorage.key(i);
+        if (!key) continue;
+        if (key.startsWith('mi_ptu_') || (includeAuth && key.startsWith('sb-'))) {
+          keysToRemove.push(key);
+        }
+      }
+      for (const key of keysToRemove) {
+        window.localStorage.removeItem(key);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+
+    try {
+      const sessionKeys: string[] = [];
+      for (let i = 0; i < window.sessionStorage.length; i += 1) {
+        const key = window.sessionStorage.key(i);
+        if (!key) continue;
+        if (key.startsWith('mi_ptu_') || (includeAuth && key.startsWith('sb-'))) {
+          sessionKeys.push(key);
+        }
+      }
+      for (const key of sessionKeys) {
+        window.sessionStorage.removeItem(key);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+
+    if ('caches' in window) {
+      try {
+        const cacheNames = await window.caches.keys();
+        await Promise.all(cacheNames.map((name) => window.caches.delete(name)));
+      } catch {
+        // Ignore cache cleanup errors
+      }
+    }
+  }
+}
+
 export async function logOut() {
   if (!supabase) return;
   await supabase.auth.signOut();
@@ -1828,6 +1885,173 @@ async function handleDirectSupabaseRequest(
         }
       }
       return jsonResponse({ ok: true });
+    }
+
+    // POST /api/account/wipe-data — deletes all user's families/patients/medications/boxes & local storage
+    if (path === '/api/account/wipe-data' && method === 'POST') {
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('wipe_my_account_data');
+
+      if (!rpcErr) {
+        await clearAllLocalAppStorage({ includeAuth: false });
+        return jsonResponse({ ok: true, result: rpcData ?? null });
+      }
+
+      if (!isMissingRpcFunctionError(rpcErr)) {
+        return jsonResponse(
+          { error: rpcErr.message || 'No se pudieron borrar los datos de tu cuenta.' },
+          500,
+        );
+      }
+
+      // Fallback when wipe_my_account_data RPC is not installed yet in Supabase
+      const { data: myMemberships, error: memErr } = await supabase
+        .from('family_members')
+        .select('family_group_id')
+        .eq('user_id', uid);
+      if (memErr) {
+        return jsonResponse(
+          { error: memErr.message || 'No se pudieron consultar tus familias.' },
+          500,
+        );
+      }
+
+      const groupIds = Array.from(
+        new Set((myMemberships ?? []).map((m) => String(m.family_group_id))),
+      );
+
+      let deletedGroups = 0;
+      let leftGroups = 0;
+
+      if (groupIds.length > 0) {
+        const [{ data: groupRows, error: grpErr }, { data: allMembers, error: allMemErr }] =
+          await Promise.all([
+            supabase.from('family_groups').select('id, created_by').in('id', groupIds),
+            supabase.from('family_members').select('family_group_id, user_id').in('family_group_id', groupIds),
+          ]);
+
+        if (grpErr || allMemErr) {
+          return jsonResponse(
+            {
+              error:
+                grpErr?.message ||
+                allMemErr?.message ||
+                'No se pudieron comprobar los permisos de tus familias.',
+            },
+            500,
+          );
+        }
+
+        const memberCountByGroup = new Map<string, number>();
+        for (const row of allMembers ?? []) {
+          const gid = String(row.family_group_id);
+          memberCountByGroup.set(gid, (memberCountByGroup.get(gid) ?? 0) + 1);
+        }
+
+        const groupsToDelete: string[] = [];
+        const groupsToLeave: string[] = [];
+
+        for (const g of groupRows ?? []) {
+          const gid = String(g.id);
+          const createdBy = String(g.created_by || '');
+          const count = memberCountByGroup.get(gid) ?? 1;
+          if (createdBy === uid || count <= 1) {
+            groupsToDelete.push(gid);
+          } else {
+            groupsToLeave.push(gid);
+          }
+        }
+
+        if (groupsToDelete.length > 0) {
+          // Delete children explicitly first so cleanup works even without ON DELETE CASCADE
+          const { error: boxDelErr } = await supabase
+            .from('medication_boxes')
+            .delete()
+            .in('family_group_id', groupsToDelete);
+          if (boxDelErr) {
+            return jsonResponse(
+              { error: boxDelErr.message || 'No se pudieron borrar las cajas.' },
+              500,
+            );
+          }
+
+          const { error: medDelErr } = await supabase
+            .from('medications')
+            .delete()
+            .in('family_group_id', groupsToDelete);
+          if (medDelErr) {
+            return jsonResponse(
+              { error: medDelErr.message || 'No se pudieron borrar los medicamentos.' },
+              500,
+            );
+          }
+
+          const { error: patDelErr } = await supabase
+            .from('patients')
+            .delete()
+            .in('family_group_id', groupsToDelete);
+          if (patDelErr) {
+            return jsonResponse(
+              { error: patDelErr.message || 'No se pudieron borrar los pacientes.' },
+              500,
+            );
+          }
+
+          const { error: grpDelErr } = await supabase
+            .from('family_groups')
+            .delete()
+            .in('id', groupsToDelete);
+          if (grpDelErr) {
+            return jsonResponse(
+              { error: grpDelErr.message || 'No se pudieron borrar tus grupos familiares.' },
+              500,
+            );
+          }
+          deletedGroups = groupsToDelete.length;
+        }
+
+        if (groupsToLeave.length > 0) {
+          const { error: leaveErr } = await supabase
+            .from('family_members')
+            .delete()
+            .eq('user_id', uid)
+            .in('family_group_id', groupsToLeave);
+          if (leaveErr) {
+            return jsonResponse(
+              { error: leaveErr.message || 'No se pudo salir de las familias compartidas.' },
+              500,
+            );
+          }
+          leftGroups = groupsToLeave.length;
+        }
+      }
+
+      await clearAllLocalAppStorage({ includeAuth: false });
+      return jsonResponse({ ok: true, deletedGroups, leftGroups });
+    }
+
+    // DELETE /api/account — atomically wipes all data and deletes auth.users (email, password, name)
+    if (path === '/api/account' && method === 'DELETE') {
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('delete_my_account');
+
+      if (!rpcErr) {
+        await clearAllLocalAppStorage({ includeAuth: true });
+        return jsonResponse({ ok: true, result: rpcData ?? null });
+      }
+
+      if (isMissingRpcFunctionError(rpcErr)) {
+        return jsonResponse(
+          {
+            error:
+              'Para eliminar definitivamente tu cuenta (correo, contraseña y nombre), ejecuta primero el script SQL supabase_rls_hardening.sql en el SQL Editor de Supabase para instalar la función delete_my_account().',
+          },
+          501,
+        );
+      }
+
+      return jsonResponse(
+        { error: rpcErr.message || 'No se pudo eliminar definitivamente tu cuenta.' },
+        500,
+      );
     }
 
     return null;

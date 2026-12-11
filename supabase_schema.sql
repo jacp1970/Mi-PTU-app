@@ -192,16 +192,112 @@ begin
 end;
 $$;
 
+-- Borrado total de datos de la cuenta del usuario autenticado (familias propias/individuales, pacientes, medicamentos, cajas)
+create or replace function public.wipe_my_account_data()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_target_group_ids uuid[];
+  v_deleted_groups integer := 0;
+  v_left_groups integer := 0;
+  v_orphan_group_ids uuid[];
+begin
+  if v_uid is null then
+    raise exception 'Debes iniciar sesión para borrar tus datos.';
+  end if;
+
+  select coalesce(array_agg(fg.id), '{}'::uuid[])
+  into v_target_group_ids
+  from public.family_groups fg
+  where fg.created_by = v_uid
+     or (
+       exists (
+         select 1 from public.family_members fm
+         where fm.family_group_id = fg.id and fm.user_id = v_uid
+       )
+       and (
+         select count(*) from public.family_members fm2
+         where fm2.family_group_id = fg.id
+       ) <= 1
+     );
+
+  if cardinality(v_target_group_ids) > 0 then
+    delete from public.medication_boxes where family_group_id = any(v_target_group_ids);
+    delete from public.medications where family_group_id = any(v_target_group_ids);
+    delete from public.patients where family_group_id = any(v_target_group_ids);
+    delete from public.family_members where family_group_id = any(v_target_group_ids);
+    delete from public.family_groups where id = any(v_target_group_ids);
+    get diagnostics v_deleted_groups = row_count;
+  end if;
+
+  delete from public.family_members where user_id = v_uid;
+  get diagnostics v_left_groups = row_count;
+
+  select coalesce(array_agg(fg.id), '{}'::uuid[])
+  into v_orphan_group_ids
+  from public.family_groups fg
+  where not exists (
+    select 1 from public.family_members fm where fm.family_group_id = fg.id
+  );
+
+  if cardinality(v_orphan_group_ids) > 0 then
+    delete from public.medication_boxes where family_group_id = any(v_orphan_group_ids);
+    delete from public.medications where family_group_id = any(v_orphan_group_ids);
+    delete from public.patients where family_group_id = any(v_orphan_group_ids);
+    delete from public.family_groups where id = any(v_orphan_group_ids);
+    v_deleted_groups := v_deleted_groups + cardinality(v_orphan_group_ids);
+  end if;
+
+  return jsonb_build_object(
+    'deleted_groups', v_deleted_groups,
+    'left_groups', v_left_groups
+  );
+end;
+$$;
+
+-- Eliminación definitiva de la cuenta: borra todos los datos y elimina auth.users (correo, contraseña, nombre y sesiones)
+create or replace function public.delete_my_account()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, auth
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_wipe_result jsonb;
+begin
+  if v_uid is null then
+    raise exception 'Debes iniciar sesión para eliminar tu cuenta.';
+  end if;
+
+  v_wipe_result := public.wipe_my_account_data();
+  delete from auth.users where id = v_uid;
+
+  return jsonb_build_object(
+    'account_deleted', true,
+    'wipe', v_wipe_result
+  );
+end;
+$$;
+
 -- Permisos mínimos en funciones RPC
 revoke all on function public.is_family_member(uuid) from public;
 revoke all on function public.preview_family_invite(text) from public;
 revoke all on function public.accept_family_invite(text) from public;
 revoke all on function public.create_family_group(text, text) from public;
+revoke all on function public.wipe_my_account_data() from public;
+revoke all on function public.delete_my_account() from public;
 
 grant execute on function public.is_family_member(uuid) to authenticated;
 grant execute on function public.preview_family_invite(text) to anon, authenticated;
 grant execute on function public.accept_family_invite(text) to authenticated;
 grant execute on function public.create_family_group(text, text) to authenticated;
+grant execute on function public.wipe_my_account_data() to authenticated;
+grant execute on function public.delete_my_account() to authenticated;
 
 -- 9. Privilegios mínimos a nivel de tabla (cero acceso directo para anon)
 revoke all on table
