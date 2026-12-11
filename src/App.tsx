@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  PENDING_INVITE_STORAGE_KEY,
   authFetch,
   getInvitePreview,
   isSupabaseConfigured,
@@ -73,15 +74,40 @@ const NAV_ITEMS: Array<{ id: AppTab; label: string; icon: Icon3DType }> = [
   { id: 'familia', label: 'Familias', icon: 'familia' },
 ];
 
+function readInitialInviteCode(): string | null {
+  try {
+    const url = new URL(window.location.href);
+    const queryCode = url.searchParams.get('invite');
+    const pathMatch = /^\/invite\/([A-Za-z0-9_-]+)/i.exec(url.pathname);
+    const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''));
+    const hashCode = hashParams.get('invite');
+
+    const fromUrl = (queryCode || pathMatch?.[1] || hashCode || '')
+      .trim()
+      .replace(/[^A-Za-z0-9]/g, '')
+      .toUpperCase();
+
+    if (fromUrl) {
+      localStorage.setItem(PENDING_INVITE_STORAGE_KEY, fromUrl);
+      return fromUrl;
+    }
+
+    const stored = (localStorage.getItem(PENDING_INVITE_STORAGE_KEY) || '')
+      .trim()
+      .replace(/[^A-Za-z0-9]/g, '')
+      .toUpperCase();
+    return stored || null;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [supabaseUser, setSupabaseUser] = useState<SupabaseAuthUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
 
-  // Invite URL detection (?invite=CODE)
-  const [pendingInviteCode, setPendingInviteCode] = useState<string | null>(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get('invite')?.trim() || null;
-  });
+  // Invite URL detection (?invite=CODE, /invite/CODE, or persisted across login/email confirmation)
+  const [pendingInviteCode, setPendingInviteCode] = useState<string | null>(readInitialInviteCode);
   const [pendingInviteGroupName, setPendingInviteGroupName] = useState<string | null>(null);
   const [inviteBanner, setInviteBanner] = useState<{ code: string; name: string } | null>(null);
   const [acceptingInvite, setAcceptingInvite] = useState(false);
@@ -278,12 +304,15 @@ export default function App() {
     }
   }, [authReady, supabaseUserId]);
 
-  // Keep invite banner name updated once preview resolves
+  // Keep invite banner synced whenever user is signed in and a pending invite exists
   useEffect(() => {
-    if (inviteBanner && pendingInviteGroupName && inviteBanner.name !== pendingInviteGroupName) {
-      setInviteBanner({ ...inviteBanner, name: pendingInviteGroupName });
-    }
-  }, [inviteBanner, pendingInviteGroupName]);
+    if (!authReady || !supabaseUserId || !pendingInviteCode) return;
+    setInviteBanner((prev) => {
+      const nextName = pendingInviteGroupName || pendingInviteCode;
+      if (prev && prev.code === pendingInviteCode && prev.name === nextName) return prev;
+      return { code: pendingInviteCode, name: nextName };
+    });
+  }, [authReady, supabaseUserId, pendingInviteCode, pendingInviteGroupName]);
 
   // Real-time sync for active family_group_id
   const handleRealtimeSync = useCallback(() => {
@@ -306,10 +335,17 @@ export default function App() {
   };
 
   const clearInviteParam = () => {
+    try {
+      localStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
     const url = new URL(window.location.href);
     url.searchParams.delete('invite');
-    window.history.replaceState({}, '', url.pathname + url.search);
+    const cleanPath = /^\/invite\/[^/]+/i.test(url.pathname) ? '/' : url.pathname;
+    window.history.replaceState({}, '', cleanPath + url.search);
     setPendingInviteCode(null);
+    setPendingInviteGroupName(null);
     setInviteBanner(null);
   };
 

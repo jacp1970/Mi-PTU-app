@@ -175,13 +175,46 @@ export async function signInWithEmail(email: string, password: string) {
   return data;
 }
 
-export async function signUpWithEmail(email: string, password: string, displayName: string) {
+export const PENDING_INVITE_STORAGE_KEY = 'mi_ptu_pending_invite_code';
+
+function buildAuthRedirectUrl(inviteCode?: string | null): string | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const code = (
+    inviteCode ||
+    new URLSearchParams(window.location.search).get('invite') ||
+    window.localStorage.getItem(PENDING_INVITE_STORAGE_KEY) ||
+    ''
+  )
+    .trim()
+    .replace(/[^A-Za-z0-9]/g, '')
+    .toUpperCase();
+
+  return code
+    ? `${window.location.origin}/?invite=${encodeURIComponent(code)}`
+    : window.location.origin;
+}
+
+function isMissingRpcFunctionError(
+  error: { code?: string; message?: string } | null | undefined,
+): boolean {
+  if (!error) return false;
+  if (error.code === 'PGRST202' || error.code === '42883') return true;
+  const msg = String(error.message || '');
+  return /could not find the function|function .* does not exist/i.test(msg);
+}
+
+export async function signUpWithEmail(
+  email: string,
+  password: string,
+  displayName: string,
+  inviteCode?: string | null,
+) {
   const client = requireSupabase();
   const { data, error } = await client.auth.signUp({
     email: email.trim(),
     password,
     options: {
-      emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+      emailRedirectTo: buildAuthRedirectUrl(inviteCode),
       data: {
         full_name: displayName.trim(),
         name: displayName.trim(),
@@ -202,13 +235,13 @@ export async function signUpWithEmail(email: string, password: string, displayNa
   return data;
 }
 
-export async function resendConfirmationEmail(email: string) {
+export async function resendConfirmationEmail(email: string, inviteCode?: string | null) {
   const client = requireSupabase();
   const { error } = await client.auth.resend({
     type: 'signup',
     email: email.trim(),
     options: {
-      emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+      emailRedirectTo: buildAuthRedirectUrl(inviteCode),
     },
   });
   if (error) throw translateSupabaseAuthError(error.message);
@@ -233,8 +266,35 @@ export async function getInvitePreview(
   code: string,
 ): Promise<{ id: string; name: string; inviteCode: string } | null> {
   if (!supabase) return null;
-  const normalized = code.trim().toUpperCase();
+  const normalized = code
+    .trim()
+    .replace(/[^A-Za-z0-9]/g, '')
+    .toUpperCase();
   if (!normalized) return null;
+
+  // Prefer SECURITY DEFINER RPC so non-members can preview the group name safely under RLS
+  const { data: rpcData, error: rpcErr } = await supabase.rpc('preview_family_invite', {
+    p_invite_code: normalized,
+  });
+
+  if (!rpcErr && rpcData) {
+    const row = Array.isArray(rpcData)
+      ? (rpcData[0] as Record<string, unknown> | undefined)
+      : (rpcData as Record<string, unknown>);
+    if (row && row.id) {
+      return {
+        id: String(row.id),
+        name: String(row.name || ''),
+        inviteCode: String(row.invite_code || normalized),
+      };
+    }
+    return null;
+  }
+
+  if (rpcErr && !isMissingRpcFunctionError(rpcErr)) {
+    return null;
+  }
+
   const { data: grp } = await supabase
     .from('family_groups')
     .select('id, name, invite_code')
@@ -636,16 +696,12 @@ async function handleDirectSupabaseRequest(
   // Public invite preview: GET /api/invites/:code
   const invitePreviewMatch = /^\/api\/invites\/([^/]+)$/.exec(path);
   if (invitePreviewMatch && method === 'GET') {
-    const code = decodeURIComponent(invitePreviewMatch[1]).toUpperCase();
-    const { data: grp } = await supabase
-      .from('family_groups')
-      .select('id, name, invite_code')
-      .eq('invite_code', code)
-      .maybeSingle();
-    if (!grp) return jsonResponse({ error: 'Invitación no encontrada.' }, 404);
-    return jsonResponse({
-      group: { id: grp.id, name: grp.name, inviteCode: grp.invite_code },
-    });
+    const code = decodeURIComponent(invitePreviewMatch[1])
+      .replace(/[^A-Za-z0-9]/g, '')
+      .toUpperCase();
+    const preview = await getInvitePreview(code);
+    if (!preview) return jsonResponse({ error: 'Invitación no encontrada.' }, 404);
+    return jsonResponse({ group: preview });
   }
 
   if (!authUser) {
@@ -980,7 +1036,41 @@ async function handleDirectSupabaseRequest(
     // POST /api/invites/:code/accept
     const acceptMatch = /^\/api\/invites\/([^/]+)\/accept$/.exec(path);
     if (acceptMatch && method === 'POST') {
-      const code = decodeURIComponent(acceptMatch[1]).toUpperCase();
+      const code = decodeURIComponent(acceptMatch[1])
+        .replace(/[^A-Za-z0-9]/g, '')
+        .toUpperCase();
+
+      if (!code) {
+        return jsonResponse({ error: 'Código de invitación no válido.' }, 400);
+      }
+
+      // 1. Prefer SECURITY DEFINER RPC so non-members can join under strict Supabase RLS
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('accept_family_invite', {
+        p_invite_code: code,
+      });
+
+      if (!rpcErr && rpcData) {
+        const row = Array.isArray(rpcData)
+          ? (rpcData[0] as Record<string, unknown> | undefined)
+          : (rpcData as Record<string, unknown>);
+        if (row && row.id) {
+          return jsonResponse({
+            group: {
+              id: String(row.id),
+              name: String(row.name || ''),
+              inviteCode: String(row.invite_code || code),
+            },
+          });
+        }
+      }
+
+      if (rpcErr && !isMissingRpcFunctionError(rpcErr)) {
+        const msg = String(rpcErr.message || 'No se pudo aceptar la invitación.');
+        const status = /no válido|not found|no encontrada/i.test(msg) ? 404 : 500;
+        return jsonResponse({ error: msg }, status);
+      }
+
+      // 2. Fallback when RPC function is not installed yet in Supabase
       const { data: grp, error: grpErr } = await supabase
         .from('family_groups')
         .select('*')
@@ -989,7 +1079,15 @@ async function handleDirectSupabaseRequest(
       if (grpErr) {
         return jsonResponse({ error: grpErr.message || 'No se pudo comprobar la invitación.' }, 500);
       }
-      if (!grp) return jsonResponse({ error: 'Código de invitación no válido.' }, 404);
+      if (!grp) {
+        return jsonResponse(
+          {
+            error:
+              'No se pudo validar la invitación. Comprueba que el código sea correcto o ejecuta la función SQL de invitaciones en Supabase.',
+          },
+          404,
+        );
+      }
       const { error: upsertErr } = await supabase.from('family_members').upsert(
         {
           family_group_id: grp.id,

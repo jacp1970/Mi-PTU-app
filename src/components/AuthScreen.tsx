@@ -56,7 +56,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setShowResendConfirmation(false);
     try {
       if (mode === 'register') {
-        const res = await signUpWithEmail(email, password, displayName || email.split('@')[0]);
+        const res = await signUpWithEmail(
+          email,
+          password,
+          displayName || email.split('@')[0],
+          pendingInviteCode,
+        );
         if (res.user && !res.session) {
           setInfoMessage(
             'Cuenta creada. Revisa tu correo electrónico (y la carpeta de spam) para confirmar tu cuenta antes de iniciar sesión.',
@@ -81,7 +86,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setResending(true);
     setError(null);
     try {
-      await resendConfirmationEmail(email);
+      await resendConfirmationEmail(email, pendingInviteCode);
       setShowResendConfirmation(false);
       setInfoMessage(
         'Correo de confirmación reenviado. Revisa tu bandeja de entrada o spam y pulsa el enlace.',
@@ -125,7 +130,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     : `Código: ${pendingInviteCode}`}
                 </p>
                 <p className="text-xs text-[#64748B] mt-1">
-                  Inicia sesión para entrar directamente como administrador del grupo.
+                  Inicia sesión o crea una cuenta para unirte directamente al grupo familiar.
                 </p>
               </div>
             </div>

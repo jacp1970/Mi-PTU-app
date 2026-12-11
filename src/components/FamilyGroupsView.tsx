@@ -106,14 +106,19 @@ export const FamilyGroupsView: React.FC<FamilyGroupsViewProps> = ({
 
     let code = raw;
     try {
-      if (raw.includes('invite=')) {
+      if (raw.includes('invite=') || raw.includes('/invite/')) {
         const parsed = new URL(raw);
-        code = parsed.searchParams.get('invite') || raw;
+        const pathMatch = /^\/invite\/([A-Za-z0-9_-]+)/i.exec(parsed.pathname);
+        code = parsed.searchParams.get('invite') || pathMatch?.[1] || raw;
       }
     } catch {
-      const match = /invite=([A-Za-z0-9_-]+)/.exec(raw);
-      if (match) code = match[1];
+      const queryMatch = /invite=([A-Za-z0-9_-]+)/i.exec(raw);
+      const pathMatch = /\/invite\/([A-Za-z0-9_-]+)/i.exec(raw);
+      if (queryMatch) code = queryMatch[1];
+      else if (pathMatch) code = pathMatch[1];
     }
+    code = code.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    if (!code) return;
 
     setJoining(true);
     setFeedback(null);

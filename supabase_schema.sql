@@ -68,3 +68,51 @@ create table if not exists public.medication_boxes (
   remaining_units double precision not null,
   created_at timestamptz not null default now()
 );
+
+-- 6. Funciones RPC para enlaces de invitación (permiten unirse aunque RLS esté activo)
+create or replace function public.preview_family_invite(p_invite_code text)
+returns table (id uuid, name text, invite_code text)
+language sql
+security definer
+set search_path = public
+as $$
+  select fg.id, fg.name, fg.invite_code
+  from public.family_groups fg
+  where upper(fg.invite_code) = upper(trim(coalesce(p_invite_code, '')))
+  limit 1;
+$$;
+
+create or replace function public.accept_family_invite(p_invite_code text)
+returns table (id uuid, name text, invite_code text)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid text := auth.uid()::text;
+  v_group public.family_groups%rowtype;
+begin
+  if v_uid is null or v_uid = '' then
+    raise exception 'Debes iniciar sesión para aceptar la invitación.';
+  end if;
+
+  select * into v_group
+  from public.family_groups fg
+  where upper(fg.invite_code) = upper(trim(coalesce(p_invite_code, '')))
+  limit 1;
+
+  if not found then
+    raise exception 'Código de invitación no válido.';
+  end if;
+
+  insert into public.family_members (family_group_id, user_id, role)
+  values (v_group.id, v_uid, 'admin')
+  on conflict (family_group_id, user_id) do nothing;
+
+  return query select v_group.id, v_group.name, v_group.invite_code;
+end;
+$$;
+
+grant execute on function public.preview_family_invite(text) to anon, authenticated;
+grant execute on function public.accept_family_invite(text) to authenticated;
+
