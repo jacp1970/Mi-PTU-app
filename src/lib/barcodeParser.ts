@@ -1,11 +1,12 @@
 export interface ParsedMedicationCode {
   raw: string;
-  format: 'EAN-13' | 'GS1-DataMatrix' | 'CN' | 'UNKNOWN';
+  format: 'EAN-13' | 'GS1-DataMatrix' | 'QR' | 'CN' | 'UNKNOWN';
   cnCode: string | null;
   gtin: string | null;
   expiryDate: string | null; // YYYY-MM-DD
   batchCode: string | null;
   serialNumber: string | null;
+  nameHint?: string | null;
 }
 
 function gs1DateToIso(yymmdd: string): string | null {
@@ -22,6 +23,26 @@ function gs1DateToIso(yymmdd: string): string | null {
   const maxDay = new Date(year, mm, 0).getDate();
   if (dd < 1 || dd > maxDay) return null;
   return `${year}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
+}
+
+function parseFlexibleDate(val: string): string | null {
+  const trimmed = val.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  if (/^\d{6}$/.test(trimmed)) return gs1DateToIso(trimmed);
+  const dmy = /^(\d{2})[./-](\d{2})[./-](\d{4})$/.exec(trimmed);
+  if (dmy) {
+    return `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+  }
+  const my = /^(\d{2})[./-](\d{4})$/.exec(trimmed);
+  if (my) {
+    const mm = Number(my[1]);
+    const yyyy = Number(my[2]);
+    if (mm >= 1 && mm <= 12) {
+      const lastDay = new Date(yyyy, mm, 0).getDate();
+      return `${yyyy}-${String(mm).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+    }
+  }
+  return null;
 }
 
 function extractCnFromEanOrGtin(code: string): string | null {
@@ -44,21 +65,123 @@ function extractCnFromEanOrGtin(code: string): string | null {
   return null;
 }
 
+function tryParseQrUrlOrJson(raw: string, cleaned: string): ParsedMedicationCode | null {
+  // QR containing JSON payload (e.g. custom pharmacy or app QR)
+  if (cleaned.startsWith('{') && cleaned.endsWith('}')) {
+    try {
+      const obj = JSON.parse(cleaned) as Record<string, unknown>;
+      const cnRaw = String(obj.cn ?? obj.cnCode ?? obj.cn_code ?? obj.gtin ?? obj.ean ?? '');
+      const cnCode = extractCnFromEanOrGtin(cnRaw);
+      const expiryRaw = String(obj.expiryDate ?? obj.expiry ?? obj.caducidad ?? obj.exp ?? '');
+      const batchRaw = String(obj.batchCode ?? obj.batch ?? obj.lote ?? obj.lot ?? '').trim();
+      const nameHint = String(obj.name ?? obj.nombre ?? obj.medicamento ?? '').trim() || null;
+      if (cnCode || expiryRaw || batchRaw || nameHint) {
+        return {
+          raw,
+          format: 'QR',
+          cnCode,
+          gtin: null,
+          expiryDate: expiryRaw ? parseFlexibleDate(expiryRaw) : null,
+          batchCode: batchRaw || null,
+          serialNumber: null,
+          nameHint,
+        };
+      }
+    } catch {
+      // Not valid JSON, continue
+    }
+  }
+
+  // GS1 Digital Link URL or CIMA / pharmacy URL in QR code
+  if (/^https?:\/\//i.test(cleaned)) {
+    try {
+      const url = new URL(cleaned);
+      const pathSegments = url.pathname.split('/').filter(Boolean);
+      let gtin: string | null = null;
+      let cnCode: string | null = null;
+      let batchCode: string | null = null;
+      let serialNumber: string | null = null;
+      let expiryDate: string | null = null;
+
+      for (let i = 0; i < pathSegments.length - 1; i++) {
+        const seg = pathSegments[i];
+        const next = decodeURIComponent(pathSegments[i + 1] || '');
+        if (seg === '01' && /^\d{13,14}$/.test(next)) {
+          gtin = next.length === 13 ? `0${next}` : next;
+          cnCode = cnCode || extractCnFromEanOrGtin(next);
+          i++;
+        } else if (seg === '10' && next) {
+          batchCode = next;
+          i++;
+        } else if (seg === '21' && next) {
+          serialNumber = next;
+          i++;
+        } else if (seg === '712' && next) {
+          cnCode = extractCnFromEanOrGtin(next) || cnCode;
+          i++;
+        }
+      }
+
+      const qp17 = url.searchParams.get('17') || url.searchParams.get('exp') || url.searchParams.get('caducidad');
+      if (qp17) expiryDate = parseFlexibleDate(qp17);
+
+      const qp10 = url.searchParams.get('10') || url.searchParams.get('lot') || url.searchParams.get('lote');
+      if (qp10 && !batchCode) batchCode = qp10;
+
+      const qpCn =
+        url.searchParams.get('cn') ||
+        url.searchParams.get('nregistro') ||
+        url.searchParams.get('712') ||
+        url.searchParams.get('01');
+      if (qpCn && !cnCode) {
+        cnCode = extractCnFromEanOrGtin(qpCn);
+      }
+
+      if (!cnCode) {
+        const pathCnMatch = /847000(\d{6})/.exec(cleaned);
+        if (pathCnMatch) cnCode = pathCnMatch[1];
+      }
+
+      if (cnCode || gtin || batchCode || expiryDate) {
+        return {
+          raw,
+          format: 'QR',
+          cnCode,
+          gtin,
+          expiryDate,
+          batchCode,
+          serialNumber,
+        };
+      }
+    } catch {
+      // Ignore malformed URL
+    }
+  }
+
+  return null;
+}
+
 /**
  * Parses Spanish pharmacy EAN-13 barcodes, GS1 DataMatrix (FNC1 or parenthesized),
+ * QR codes (GS1 Digital Link, pharmacy URLs, JSON, or GS1 strings),
  * and direct 6-digit Código Nacional strings.
  */
 export function parseMedicationBarcode(rawInput: string): ParsedMedicationCode {
   const raw = rawInput.trim();
-  // Remove leading AIM symbology identifiers like ]d2, ]C1, ]E0
-  const cleaned = raw.replace(/^\][a-zA-Z]\d/, '');
+  // Remove leading AIM symbology identifiers like ]d2, ]C1, ]E0, ]Q3
+  const cleaned = raw.replace(/^\][a-zA-Z]\d/, '').trim();
 
-  // Case 1: Pure numeric EAN-13 or CN
-  if (/^\d{6,7}$/.test(cleaned)) {
+  // Case 0: QR URL or JSON payload
+  const qrParsed = tryParseQrUrlOrJson(raw, cleaned);
+  if (qrParsed) return qrParsed;
+
+  // Case 1: Pure numeric EAN-13, GTIN-14 or CN (tolerate spaces/dots like "654321.9")
+  const compactNumeric = cleaned.replace(/[\s.-]/g, '');
+  if (/^\d{6,7}$/.test(compactNumeric)) {
     return {
       raw,
       format: 'CN',
-      cnCode: extractCnFromEanOrGtin(cleaned),
+      cnCode: extractCnFromEanOrGtin(compactNumeric),
       gtin: null,
       expiryDate: null,
       batchCode: null,
@@ -66,12 +189,24 @@ export function parseMedicationBarcode(rawInput: string): ParsedMedicationCode {
     };
   }
 
-  if (/^\d{13}$/.test(cleaned)) {
+  if (/^\d{13}$/.test(compactNumeric)) {
     return {
       raw,
       format: 'EAN-13',
-      cnCode: extractCnFromEanOrGtin(cleaned),
-      gtin: `0${cleaned}`,
+      cnCode: extractCnFromEanOrGtin(compactNumeric),
+      gtin: `0${compactNumeric}`,
+      expiryDate: null,
+      batchCode: null,
+      serialNumber: null,
+    };
+  }
+
+  if (/^\d{14}$/.test(compactNumeric) && compactNumeric.startsWith('0847000')) {
+    return {
+      raw,
+      format: 'EAN-13',
+      cnCode: extractCnFromEanOrGtin(compactNumeric),
+      gtin: compactNumeric,
       expiryDate: null,
       batchCode: null,
       serialNumber: null,
@@ -116,7 +251,7 @@ export function parseMedicationBarcode(rawInput: string): ParsedMedicationCode {
     };
   }
 
-  // Case 3: Raw GS1 DataMatrix with FNC1 (\x1d / GS char) or fixed-length AIs
+  // Case 3: Raw GS1 DataMatrix / QR with FNC1 (\x1d / GS char) or fixed-length AIs
   let gtin: string | null = null;
   let expiryDate: string | null = null;
   let batchCode: string | null = null;

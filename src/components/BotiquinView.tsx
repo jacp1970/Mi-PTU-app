@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Loader2, Minus, Plus, Search, Trash2, UserPlus } from 'lucide-react';
+import { Loader2, Minus, Plus, QrCode, Search, Trash2, UserPlus } from 'lucide-react';
 import { authFetch } from '../lib/supabase';
 import { parseTimeToMinutes } from '../lib/stockMath';
 import { computeLiveMedicationState } from '../lib/stockMath';
@@ -14,6 +14,7 @@ interface BotiquinViewProps {
   onAddPatient: () => void;
   onOpenAddBox: (med: Medication) => void;
   onOpenEditMed: (med: Medication) => void;
+  onOpenScanBox: () => void;
   onRefresh: () => void;
   nowTick: Date;
 }
@@ -61,6 +62,7 @@ export const BotiquinView: React.FC<BotiquinViewProps> = ({
   onAddPatient,
   onOpenAddBox,
   onOpenEditMed,
+  onOpenScanBox,
   onRefresh,
   nowTick,
 }) => {
@@ -184,16 +186,27 @@ export const BotiquinView: React.FC<BotiquinViewProps> = ({
         })}
       </div>
 
-      {/* Compact Search Bar */}
-      <div className="relative">
-        <Search className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-        <input
-          type="search"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Buscar medicamento o principio activo..."
-          className="w-full min-h-[48px] rounded-xl border border-[#E2E8F0] bg-white pl-10 pr-4 text-sm text-[#0F172A] focus:border-[#0284C7] focus:outline-none"
-        />
+      {/* Compact Search Bar + Direct QR/Barcode Stock Scan Button */}
+      <div className="flex items-center gap-2">
+        <div className="relative flex-1 min-w-0">
+          <Search className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Buscar medicamento o principio..."
+            className="w-full min-h-[48px] rounded-xl border border-[#E2E8F0] bg-white pl-10 pr-3 text-sm text-[#0F172A] focus:border-[#0284C7] focus:outline-none"
+          />
+        </div>
+        <button
+          type="button"
+          onClick={onOpenScanBox}
+          aria-label="Escanear QR o código de barras para registrar stock"
+          className="min-h-[48px] px-3.5 rounded-xl bg-[#0D9488] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 active:scale-[0.98] transition"
+        >
+          <QrCode className="w-4 h-4" />
+          <span>Escanear</span>
+        </button>
       </div>
 
       {actionError && (

@@ -144,12 +144,14 @@ export default function App() {
       unitsPerBox?: number;
       batchCode?: string;
       expiryDate?: string;
+      fromScan?: boolean;
     } | null;
   }>({ open: false, medication: null, prefill: null });
   const [addBoxSheet, setAddBoxSheet] = useState<{
     medication: Medication;
     batchCode?: string;
     expiryDate?: string;
+    initialUnitsOverride?: number;
     fromPharmacy?: boolean;
   } | null>(null);
   const [patientModal, setPatientModal] = useState<{ open: boolean; patient: Patient | null }>({
@@ -429,21 +431,51 @@ export default function App() {
   const handleScannerResult = ({ parsed, cima }: ScanResultPayload) => {
     setShowScannerSheet(false);
     const meds = groupState?.medications ?? [];
+    const patientMeds = meds.filter(
+      (m) => !defaultPatientIdForActions || m.patientId === defaultPatientIdForActions,
+    );
 
+    const normalizeText = (value: string | null | undefined) =>
+      (value || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+
+    // 1. Match by exact Código Nacional (CN)
+    let existing: Medication | undefined;
     if (parsed.cnCode) {
-      const existing = meds.find(
-        (m) =>
-          (!defaultPatientIdForActions || m.patientId === defaultPatientIdForActions) &&
-          m.cnCode === parsed.cnCode,
-      );
-      if (existing) {
-        setAddBoxSheet({
-          medication: existing,
-          batchCode: parsed.batchCode ?? '',
-          expiryDate: parsed.expiryDate ?? '',
+      existing = patientMeds.find((m) => m.cnCode === parsed.cnCode);
+    }
+
+    // 2. Fallback match by active ingredient or medication name (helpful for PTU-imported meds without CN)
+    if (!existing && (cima?.activeIngredient || cima?.name || parsed.nameHint)) {
+      const scannedIngredient = normalizeText(cima?.activeIngredient);
+      const scannedName = normalizeText(cima?.name || parsed.nameHint);
+      const scannedFirstWord = (scannedIngredient || scannedName).split(' ')[0] || '';
+
+      if (scannedFirstWord.length >= 4) {
+        existing = patientMeds.find((m) => {
+          const medName = normalizeText(m.name);
+          const medIng = normalizeText(m.activeIngredient);
+          if (scannedIngredient && medIng && (medIng.includes(scannedIngredient) || scannedIngredient.includes(medIng))) {
+            return true;
+          }
+          return medName.includes(scannedFirstWord) || medIng.includes(scannedFirstWord);
         });
-        return;
       }
+    }
+
+    if (existing) {
+      setAddBoxSheet({
+        medication: existing,
+        batchCode: parsed.batchCode ?? '',
+        expiryDate: parsed.expiryDate ?? '',
+        initialUnitsOverride: cima?.unitsPerBox || undefined,
+        fromPharmacy: activeTab === 'farmacia',
+      });
+      return;
     }
 
     setMedFormSheet({
@@ -451,13 +483,14 @@ export default function App() {
       medication: null,
       prefill: {
         cnCode: cima?.cnCode || parsed.cnCode || '',
-        name: cima?.name || '',
+        name: cima?.name || parsed.nameHint || '',
         activeIngredient: cima?.activeIngredient || '',
         dosePerUnit: cima?.dosePerUnit || '',
         indication: cima?.indication || '',
         unitsPerBox: cima?.unitsPerBox || 30,
         batchCode: parsed.batchCode || '',
         expiryDate: parsed.expiryDate || '',
+        fromScan: true,
       },
     });
   };
@@ -924,6 +957,7 @@ export default function App() {
                   onOpenEditMed={(med) =>
                     setMedFormSheet({ open: true, medication: med, prefill: null })
                   }
+                  onOpenScanBox={() => handleFabAction('scan')}
                   onRefresh={() => {
                     if (activeGroupId) void loadGroupDetail(activeGroupId);
                   }}
@@ -940,6 +974,7 @@ export default function App() {
                   onEditPatient={(p) => setPatientModal({ open: true, patient: p })}
                   onAddPatient={() => setPatientModal({ open: true, patient: null })}
                   onOpenAddBox={(med) => setAddBoxSheet({ medication: med, fromPharmacy: true })}
+                  onOpenScanBox={() => handleFabAction('scan')}
                   onRefresh={() => {
                     if (activeGroupId) void loadGroupDetail(activeGroupId);
                   }}
@@ -1067,9 +1102,11 @@ export default function App() {
                     <QrCode className="w-5 h-5" />
                   </div>
                   <div>
-                    <p className="text-sm font-bold text-[#0F172A]">Escanear caja</p>
+                    <p className="text-sm font-bold text-[#0F172A]">
+                      Escanear QR o código de barras
+                    </p>
                     <p className="text-xs text-[#64748B]">
-                      Código EAN-13 (CIMA) o DataMatrix (lote y caducidad)
+                      Código de barras (EAN-13), QR o DataMatrix para registrar stock
                     </p>
                   </div>
                 </button>
@@ -1203,6 +1240,7 @@ export default function App() {
             medication={liveAddBoxMedication}
             initialBatchCode={addBoxSheet.batchCode}
             initialExpiryDate={addBoxSheet.expiryDate}
+            initialUnitsOverride={addBoxSheet.initialUnitsOverride}
             fromPharmacy={addBoxSheet.fromPharmacy}
             onSaved={() => {
               if (activeGroupId) void loadGroupDetail(activeGroupId);

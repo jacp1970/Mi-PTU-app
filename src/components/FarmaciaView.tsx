@@ -6,6 +6,7 @@ import {
   Edit3,
   Loader2,
   Plus,
+  QrCode,
   Trash2,
   UserPlus,
 } from 'lucide-react';
@@ -25,6 +26,7 @@ interface FarmaciaViewProps {
   onEditPatient: (patient: Patient) => void;
   onAddPatient: () => void;
   onOpenAddBox: (med: Medication) => void;
+  onOpenScanBox: () => void;
   onRefresh: () => void;
   nowTick: Date;
 }
@@ -37,6 +39,7 @@ export const FarmaciaView: React.FC<FarmaciaViewProps> = ({
   onEditPatient,
   onAddPatient,
   onOpenAddBox,
+  onOpenScanBox,
   onRefresh,
   nowTick,
 }) => {
@@ -218,11 +221,21 @@ export const FarmaciaView: React.FC<FarmaciaViewProps> = ({
 
       {/* Shopping List Section */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between px-0.5">
-          <h3 className="text-base font-extrabold text-[#0F172A]">Lista para comprar</h3>
-          <span className="text-xs font-extrabold text-[#DC2626] tabular-nums">
-            {shoppingList.length} {shoppingList.length === 1 ? 'pendiente' : 'pendientes'}
-          </span>
+        <div className="flex items-center justify-between gap-2 px-0.5">
+          <div>
+            <h3 className="text-base font-extrabold text-[#0F172A]">Lista para comprar</h3>
+            <span className="text-xs font-extrabold text-[#DC2626] tabular-nums">
+              {shoppingList.length} {shoppingList.length === 1 ? 'pendiente' : 'pendientes'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenScanBox}
+            className="min-h-[44px] px-3.5 rounded-xl border border-[#0D9488] bg-[#F0FDFA] text-[#0D9488] text-xs font-bold inline-flex items-center gap-1.5 shrink-0 active:scale-[0.98] transition"
+          >
+            <QrCode className="w-4 h-4" />
+            <span>Escanear caja</span>
+          </button>
         </div>
 
         {actionError && (

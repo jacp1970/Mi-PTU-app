@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
-import { ArrowLeft, Camera, Keyboard, Loader2, Search } from 'lucide-react';
+import { ArrowLeft, Camera, ImageUp, Keyboard, Loader2, Search } from 'lucide-react';
 import { parseMedicationBarcode, type ParsedMedicationCode } from '../lib/barcodeParser';
 import { authFetch } from '../lib/supabase';
 import type { CimaMedication } from '../types/ptu';
@@ -18,19 +18,73 @@ interface BarcodeScannerModalProps {
   onClose: () => void;
 }
 
+const SUPPORTED_FORMATS = [
+  Html5QrcodeSupportedFormats.QR_CODE,
+  Html5QrcodeSupportedFormats.DATA_MATRIX,
+  Html5QrcodeSupportedFormats.EAN_13,
+  Html5QrcodeSupportedFormats.EAN_8,
+  Html5QrcodeSupportedFormats.CODE_128,
+  Html5QrcodeSupportedFormats.CODE_39,
+  Html5QrcodeSupportedFormats.UPC_A,
+  Html5QrcodeSupportedFormats.UPC_E,
+  Html5QrcodeSupportedFormats.ITF,
+];
+
+async function tryNativeBarcodeDetect(file: File): Promise<string | null> {
+  try {
+    const BarcodeDetectorCtor = (
+      window as unknown as {
+        BarcodeDetector?: new (opts?: { formats?: string[] }) => {
+          detect: (source: ImageBitmap) => Promise<Array<{ rawValue?: string }>>;
+        };
+      }
+    ).BarcodeDetector;
+
+    if (!BarcodeDetectorCtor || typeof createImageBitmap !== 'function') return null;
+
+    const detector = new BarcodeDetectorCtor({
+      formats: [
+        'qr_code',
+        'data_matrix',
+        'ean_13',
+        'ean_8',
+        'code_128',
+        'code_39',
+        'upc_a',
+        'upc_e',
+        'itf',
+      ],
+    });
+    const bitmap = await createImageBitmap(file);
+    const results = await detector.detect(bitmap);
+    const raw = results[0]?.rawValue?.trim();
+    return raw || null;
+  } catch {
+    return null;
+  }
+}
+
 export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
-  title = 'Escanear caja',
-  subtitle = 'Apunta al código EAN-13 o al DataMatrix de la caja',
+  title = 'Escanear QR o código de barras',
+  subtitle = 'Apunta al código de barras (EAN-13), QR o DataMatrix de la caja',
   lookupCima = true,
   onResult,
   onClose,
 }) => {
+  const reactId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const readerElementId = `mi-ptu-qr-reader-${reactId}`;
+  const fileReaderElementId = `mi-ptu-qr-file-reader-${reactId}`;
+
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const handledRef = useRef(false);
+
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraActive, setCameraActive] = useState(false);
   const [manualInput, setManualInput] = useState('');
   const [loadingCima, setLoadingCima] = useState(false);
+  const [scanningFile, setScanningFile] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const stopCamera = async () => {
@@ -55,6 +109,8 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       handledRef.current = false;
       return;
     }
+
+    setScanError(null);
 
     try {
       await stopCamera();
@@ -90,13 +146,8 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     const startCamera = async () => {
       let html5QrCode: Html5Qrcode | null = null;
       try {
-        html5QrCode = new Html5Qrcode('mi-ptu-qr-reader', {
-          formatsToSupport: [
-            Html5QrcodeSupportedFormats.EAN_13,
-            Html5QrcodeSupportedFormats.DATA_MATRIX,
-            Html5QrcodeSupportedFormats.QR_CODE,
-            Html5QrcodeSupportedFormats.CODE_128,
-          ],
+        html5QrCode = new Html5Qrcode(readerElementId, {
+          formatsToSupport: SUPPORTED_FORMATS,
           verbose: false,
         });
         scannerRef.current = html5QrCode;
@@ -135,7 +186,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       } catch {
         if (mounted) {
           setCameraError(
-            'No se pudo abrir la cámara. Introduce el Código Nacional (6 dígitos) o código abajo.',
+            'No se pudo abrir la cámara en directo. Puedes subir una foto del código o escribir el Código Nacional abajo.',
           );
         }
       }
@@ -147,7 +198,53 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       mounted = false;
       void stopCamera();
     };
-  }, []);
+  }, [readerElementId]);
+
+  const handleImageFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setScanningFile(true);
+    setScanError(null);
+
+    try {
+      // 1. Try native BarcodeDetector first (very fast and accurate on mobile Safari/Chrome)
+      let decoded = await tryNativeBarcodeDetect(file);
+
+      // 2. Fallback to html5-qrcode file scan
+      if (!decoded) {
+        const fileScanner = new Html5Qrcode(fileReaderElementId, {
+          formatsToSupport: SUPPORTED_FORMATS,
+          verbose: false,
+        });
+        try {
+          decoded = await fileScanner.scanFile(file, false);
+        } finally {
+          try {
+            fileScanner.clear();
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
+      }
+
+      if (decoded && decoded.trim()) {
+        handledRef.current = true;
+        await processCode(decoded);
+      } else {
+        setScanError(
+          'No se detectó ningún código QR, DataMatrix ni código de barras en la foto. Prueba a acercar más la cámara.',
+        );
+      }
+    } catch {
+      setScanError(
+        'No se pudo leer ningún código QR, DataMatrix ni código de barras en esa imagen. Prueba con una foto más enfocada o escribe el código abajo.',
+      );
+    } finally {
+      setScanningFile(false);
+    }
+  };
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -177,35 +274,63 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
           <div className="w-14" />
         </div>
 
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          onChange={handleImageFileChange}
+          className="hidden"
+        />
+        <div id={fileReaderElementId} className="hidden" />
+
         <div className="p-4 space-y-4 overflow-y-auto">
           <p className="text-xs text-[#64748B] text-center">{subtitle}</p>
 
-          {loadingCima ? (
+          {loadingCima || scanningFile ? (
             <div className="rounded-2xl bg-[#F8FAFC] border border-[#E2E8F0] p-8 flex flex-col items-center justify-center text-center">
               <Loader2 className="w-8 h-8 text-[#0284C7] animate-spin" />
-              <p className="mt-3 text-sm font-semibold text-[#0F172A]">{statusMessage}</p>
+              <p className="mt-3 text-sm font-semibold text-[#0F172A]">
+                {scanningFile ? 'Leyendo código en la imagen...' : statusMessage}
+              </p>
             </div>
           ) : (
-            <div className="relative rounded-2xl overflow-hidden bg-[#0F172A] aspect-[4/3] w-full flex items-center justify-center">
-              <div id="mi-ptu-qr-reader" className="w-full h-full" />
-              {cameraActive && (
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                  <div className="w-56 h-40 rounded-2xl border-2 border-[#0D9488]" />
-                </div>
-              )}
-              {cameraError && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center p-5 text-center bg-[#0F172A] text-white">
-                  <Camera className="w-8 h-8 text-[#0284C7] mb-2.5" />
-                  <p className="text-xs leading-relaxed">{cameraError}</p>
-                </div>
-              )}
+            <div className="space-y-2.5">
+              <div className="relative rounded-2xl overflow-hidden bg-[#0F172A] aspect-[4/3] w-full flex items-center justify-center">
+                <div id={readerElementId} className="w-full h-full" />
+                {cameraActive && (
+                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                    <div className="w-56 h-40 rounded-2xl border-2 border-[#0D9488]" />
+                  </div>
+                )}
+                {cameraError && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center p-5 text-center bg-[#0F172A] text-white">
+                    <Camera className="w-8 h-8 text-[#0284C7] mb-2.5" />
+                    <p className="text-xs leading-relaxed">{cameraError}</p>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="w-full min-h-[48px] rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A] text-xs font-bold inline-flex items-center justify-center gap-2 active:scale-[0.99] transition"
+              >
+                <ImageUp className="w-4 h-4 text-[#0284C7]" />
+                <span>Escanear desde foto o galería</span>
+              </button>
             </div>
+          )}
+
+          {scanError && (
+            <p className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs font-medium text-[#B45309]">
+              {scanError}
+            </p>
           )}
 
           <form onSubmit={handleManualSubmit} className="space-y-2.5 pt-1">
             <label className="text-xs font-semibold text-[#0F172A] flex items-center gap-1.5">
               <Keyboard className="w-4 h-4 text-[#64748B]" />
-              <span>Código Nacional (6 dígitos), EAN-13 o DataMatrix</span>
+              <span>Código Nacional (6 dígitos), EAN-13, QR o DataMatrix</span>
             </label>
             <div className="flex gap-2">
               <input
@@ -217,7 +342,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
               />
               <button
                 type="submit"
-                disabled={loadingCima || !manualInput.trim()}
+                disabled={loadingCima || scanningFile || !manualInput.trim()}
                 className="min-h-[48px] px-4 rounded-xl bg-[#0284C7] text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-50 inline-flex items-center gap-1.5 shrink-0"
               >
                 <Search className="w-4 h-4" />

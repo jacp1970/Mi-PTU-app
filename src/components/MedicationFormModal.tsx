@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Calendar, Clock, Loader2, Plus, Search, Trash2 } from 'lucide-react';
+import { ArrowLeft, Calendar, Clock, Loader2, Plus, QrCode, Search, Trash2 } from 'lucide-react';
 import { authFetch } from '../lib/supabase';
 import { computeLiveMedicationState } from '../lib/stockMath';
 import type { CimaMedication, Medication, Patient, ScheduleTime } from '../types/ptu';
+import { BarcodeScannerModal, type ScanResultPayload } from './BarcodeScannerModal';
 
 interface MedicationFormModalProps {
   patients: Patient[];
@@ -17,6 +18,7 @@ interface MedicationFormModalProps {
     unitsPerBox?: number;
     batchCode?: string;
     expiryDate?: string;
+    fromScan?: boolean;
   } | null;
   onSaved: () => void;
   onClose: () => void;
@@ -65,10 +67,14 @@ export const MedicationFormModal: React.FC<MedicationFormModalProps> = ({
   const [nextPickupDate, setNextPickupDate] = useState(medication?.nextPickupDate ?? '');
 
   // Initial box fields (when creating)
-  const [addInitialBox, setAddInitialBox] = useState(!isEditing && !!prefill?.expiryDate);
+  const [addInitialBox, setAddInitialBox] = useState(
+    !isEditing && (!!prefill?.expiryDate || !!prefill?.fromScan),
+  );
   const [boxBatchCode, setBoxBatchCode] = useState(prefill?.batchCode ?? '');
   const [boxExpiryDate, setBoxExpiryDate] = useState(prefill?.expiryDate ?? '');
   const [boxUnits, setBoxUnits] = useState(String(prefill?.unitsPerBox ?? 30));
+  const [showScanner, setShowScanner] = useState(false);
+  const [scanNotice, setScanNotice] = useState<string | null>(null);
 
   // Manual stock adjustment (when editing)
   const [adjustStockValue, setAdjustStockValue] = useState(
@@ -118,6 +124,34 @@ export const MedicationFormModal: React.FC<MedicationFormModalProps> = ({
     }
     setCimaResults([]);
     setCimaError(null);
+  };
+
+  const handleInlineScanResult = ({ parsed, cima }: ScanResultPayload) => {
+    setShowScanner(false);
+    if (cima) {
+      applyCima(cima);
+    } else {
+      if (parsed.cnCode) setCnCode(parsed.cnCode);
+      if (parsed.nameHint && !name.trim()) setName(parsed.nameHint);
+    }
+
+    if (!isEditing) {
+      setAddInitialBox(true);
+      if (parsed.batchCode) setBoxBatchCode(parsed.batchCode);
+      if (parsed.expiryDate) setBoxExpiryDate(parsed.expiryDate);
+    }
+
+    const summary: string[] = [];
+    if (cima?.name) summary.push(cima.name);
+    else if (parsed.cnCode) summary.push(`CN ${parsed.cnCode}`);
+    if (parsed.batchCode) summary.push(`lote ${parsed.batchCode}`);
+    if (parsed.expiryDate) summary.push(`cad. ${parsed.expiryDate}`);
+
+    setScanNotice(
+      summary.length > 0
+        ? `Código escaneado: ${summary.join(' · ')}.`
+        : 'Código escaneado. Completa los datos del medicamento y su stock.',
+    );
   };
 
   const handleCimaLookup = async () => {
@@ -359,6 +393,23 @@ export const MedicationFormModal: React.FC<MedicationFormModalProps> = ({
         )}
 
         <form onSubmit={handleSubmit} className="p-4 space-y-4 overflow-y-auto flex-1">
+          {/* Quick QR / Barcode / DataMatrix Scan Button */}
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={() => setShowScanner(true)}
+              className="w-full min-h-[48px] rounded-xl border border-[#0D9488] bg-[#F0FDFA] text-[#0D9488] text-sm font-bold inline-flex items-center justify-center gap-2 active:scale-[0.99] transition"
+            >
+              <QrCode className="w-4 h-4" />
+              <span>Escanear QR o código de barras de la caja</span>
+            </button>
+            {scanNotice && (
+              <p className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2 text-xs font-semibold text-[#15803D]">
+                {scanNotice}
+              </p>
+            )}
+          </div>
+
           {/* Patient selector when creating */}
           {!isEditing && patients.length > 1 && (
             <div>
@@ -821,6 +872,16 @@ export const MedicationFormModal: React.FC<MedicationFormModalProps> = ({
           </div>
         </form>
       </div>
+
+      {showScanner && (
+        <BarcodeScannerModal
+          title="Escanear QR o código de barras"
+          subtitle="Rellena el medicamento desde CIMA y los datos de la caja en stock"
+          lookupCima={true}
+          onClose={() => setShowScanner(false)}
+          onResult={handleInlineScanResult}
+        />
+      )}
     </div>
   );
 };

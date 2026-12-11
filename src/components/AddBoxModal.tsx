@@ -9,6 +9,7 @@ interface AddBoxModalProps {
   medication: Medication;
   initialBatchCode?: string;
   initialExpiryDate?: string;
+  initialUnitsOverride?: number;
   fromPharmacy?: boolean;
   onSaved: () => void;
   onClose: () => void;
@@ -32,17 +33,21 @@ export const AddBoxModal: React.FC<AddBoxModalProps> = ({
   medication,
   initialBatchCode = '',
   initialExpiryDate = '',
+  initialUnitsOverride,
   fromPharmacy = false,
   onSaved,
   onClose,
 }) => {
   const [batchCode, setBatchCode] = useState(initialBatchCode);
   const [expiryDate, setExpiryDate] = useState(initialExpiryDate);
-  const [initialUnits, setInitialUnits] = useState(String(medication.unitsPerBox || 30));
+  const [initialUnits, setInitialUnits] = useState(
+    String(initialUnitsOverride || medication.unitsPerBox || 30),
+  );
   const [nextPickupDate, setNextPickupDate] = useState(() =>
     getInitialNextPickupDate(medication, fromPharmacy),
   );
   const [showScanner, setShowScanner] = useState(false);
+  const [scanFeedback, setScanFeedback] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -118,8 +123,14 @@ export const AddBoxModal: React.FC<AddBoxModalProps> = ({
               className="w-full min-h-[48px] rounded-xl border border-[#0D9488] bg-[#F0FDFA] text-[#0D9488] text-sm font-semibold inline-flex items-center justify-center gap-2 transition"
             >
               <QrCode className="w-4 h-4" />
-              <span>Leer lote y caducidad con DataMatrix</span>
+              <span>Escanear QR, DataMatrix o código de barras</span>
             </button>
+
+            {scanFeedback && (
+              <p className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2 text-xs font-semibold text-[#15803D]">
+                {scanFeedback}
+              </p>
+            )}
 
             <div>
               <label className="block text-xs font-semibold text-[#0F172A] mb-1.5">
@@ -217,13 +228,35 @@ export const AddBoxModal: React.FC<AddBoxModalProps> = ({
 
       {showScanner && (
         <BarcodeScannerModal
-          title="Escanear DataMatrix"
-          subtitle="Extrae automáticamente el lote y la fecha de caducidad"
-          lookupCima={false}
+          title="Escanear QR o código de barras"
+          subtitle="Lee código de barras (EAN-13), QR o DataMatrix para rellenar lote, caducidad y unidades"
+          lookupCima={true}
           onClose={() => setShowScanner(false)}
-          onResult={({ parsed }) => {
-            if (parsed.batchCode) setBatchCode(parsed.batchCode);
-            if (parsed.expiryDate) setExpiryDate(parsed.expiryDate);
+          onResult={({ parsed, cima }) => {
+            const parts: string[] = [];
+            if (parsed.batchCode) {
+              setBatchCode(parsed.batchCode);
+              parts.push(`lote ${parsed.batchCode}`);
+            }
+            if (parsed.expiryDate) {
+              setExpiryDate(parsed.expiryDate);
+              parts.push(`caducidad ${parsed.expiryDate}`);
+            }
+            if (cima?.unitsPerBox) {
+              setInitialUnits(String(cima.unitsPerBox));
+              parts.push(`${cima.unitsPerBox} uds`);
+            }
+            if (parts.length > 0) {
+              setScanFeedback(`Código leído: ${parts.join(' · ')}.`);
+            } else if (parsed.cnCode) {
+              setScanFeedback(
+                `Código Nacional ${parsed.cnCode} leído. Revisa la caducidad y guarda la caja.`,
+              );
+            } else {
+              setScanFeedback(
+                'Código leído. Completa la fecha de caducidad si no venía incluida en el código.',
+              );
+            }
             setShowScanner(false);
           }}
         />
