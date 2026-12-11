@@ -449,10 +449,102 @@ function mapSupabaseBox(row: Record<string, unknown>): MedicationBox {
   };
 }
 
+interface DeductionModeCandidate {
+  auto?: string;
+  manual?: string;
+}
+
+const DEDUCTION_MODE_CANDIDATES: ReadonlyArray<DeductionModeCandidate> = [
+  { auto: 'auto', manual: 'manual' },
+  { auto: 'automatic', manual: 'manual' },
+  { auto: 'AUTO', manual: 'MANUAL' },
+  { auto: 'AUTOMATIC', manual: 'MANUAL' },
+  { auto: 'scheduled', manual: 'manual' },
+  { auto: 'auto', manual: 'on_demand' },
+  { auto: 'automatic', manual: 'on_demand' },
+  { auto: 'scheduled', manual: 'on_demand' },
+  { auto: 'auto', manual: 'prn' },
+  { auto: 'automatic', manual: 'prn' },
+  { auto: 'automatico', manual: 'manual' },
+  { auto: 'AUTO', manual: 'ON_DEMAND' },
+  // Final fallback: omit deduction_mode so PostgreSQL uses the column's DEFAULT
+  {},
+];
+
+let resolvedDeductionModePair: DeductionModeCandidate = DEDUCTION_MODE_CANDIDATES[0];
+
+function isManualDeductionMode(val: unknown): boolean {
+  const lower = String(val ?? '')
+    .trim()
+    .toLowerCase();
+  return (
+    lower === 'manual' ||
+    lower === 'demand' ||
+    lower === 'on_demand' ||
+    lower === 'as_needed' ||
+    lower === 'prn'
+  );
+}
+
+function learnDeductionModeFromRow(rawMode: unknown): void {
+  if (typeof rawMode !== 'string') return;
+  const trimmed = rawMode.trim();
+  if (!trimmed) return;
+  if (isManualDeductionMode(trimmed)) {
+    const matched = DEDUCTION_MODE_CANDIDATES.find((c) => c.manual === trimmed);
+    if (matched && resolvedDeductionModePair.manual !== trimmed) {
+      resolvedDeductionModePair = { ...resolvedDeductionModePair, manual: trimmed };
+    }
+  } else {
+    const matched = DEDUCTION_MODE_CANDIDATES.find((c) => c.auto === trimmed);
+    if (matched) {
+      resolvedDeductionModePair = matched;
+    } else {
+      resolvedDeductionModePair = { ...resolvedDeductionModePair, auto: trimmed };
+    }
+  }
+}
+
+function isDeductionModeCheckError(error: { message?: string } | null | undefined): boolean {
+  const msg = error?.message || '';
+  return /medications_deduction_mode_check|deduction_mode.*check/i.test(msg);
+}
+
+async function runWithDeductionModeFallback<
+  R extends { data: unknown; error: { message?: string } | null },
+>(operation: (modePair: DeductionModeCandidate) => PromiseLike<R>): Promise<R> {
+  const orderedCandidates: DeductionModeCandidate[] = [
+    resolvedDeductionModePair,
+    ...DEDUCTION_MODE_CANDIDATES.filter(
+      (c) =>
+        c.auto !== resolvedDeductionModePair.auto ||
+        c.manual !== resolvedDeductionModePair.manual,
+    ),
+  ];
+
+  let lastResult: R | undefined;
+
+  for (const candidate of orderedCandidates) {
+    lastResult = await operation(candidate);
+    if (!lastResult.error) {
+      if (candidate.auto !== undefined || candidate.manual !== undefined) {
+        resolvedDeductionModePair = candidate;
+      }
+      return lastResult;
+    }
+    if (!isDeductionModeCheckError(lastResult.error)) {
+      return lastResult;
+    }
+  }
+
+  return lastResult!;
+}
+
 function mapSupabaseMedication(
   row: Record<string, unknown>,
   boxes: MedicationBox[],
 ): Medication {
+  learnDeductionModeFromRow(row.deduction_mode);
   const rawSchedule = Array.isArray(row.schedule) ? (row.schedule as ScheduleTime[]) : [];
   return {
     id: String(row.id),
@@ -462,7 +554,7 @@ function mapSupabaseMedication(
     activeIngredient: row.active_ingredients ? String(row.active_ingredients) : null,
     dosePerUnit: row.dosage ? String(row.dosage) : null,
     indication: row.description ? String(row.description) : null,
-    discountMode: row.deduction_mode === 'manual' ? 'manual' : 'auto',
+    discountMode: isManualDeductionMode(row.deduction_mode) ? 'manual' : 'auto',
     scheduleTimes: rawSchedule,
     minStock: Number(row.min_stock) || 10,
     minStockType: 'units',
@@ -511,7 +603,7 @@ async function consolidateMedicationInSupabase(medId: string): Promise<{
     ? (medRow.schedule as ScheduleTime[])
     : [];
   const elapsed =
-    medRow.deduction_mode === 'auto'
+    !isManualDeductionMode(medRow.deduction_mode)
       ? calculateElapsedScheduledUnits(
           scheduleTimes,
           String(medRow.stock_reference_at || medRow.created_at || now.toISOString()),
@@ -1321,9 +1413,10 @@ async function handleDirectSupabaseRequest(
       );
       const nowIso = new Date().toISOString();
 
-      const { data: medRow, error } = await supabase
-        .from('medications')
-        .insert({
+      const isManual = isManualDeductionMode(bodyObj.discountMode);
+      const { data: medRow, error } = await runWithDeductionModeFallback((modePair) => {
+        const modeVal = isManual ? modePair.manual : modePair.auto;
+        const insertPayload: Record<string, unknown> = {
           family_group_id: patientRow.family_group_id,
           patient_id: patientId,
           national_code: bodyObj.cnCode ? String(bodyObj.cnCode) : null,
@@ -1331,16 +1424,18 @@ async function handleDirectSupabaseRequest(
           active_ingredients: bodyObj.activeIngredient ? String(bodyObj.activeIngredient) : null,
           dosage: bodyObj.dosePerUnit ? String(bodyObj.dosePerUnit) : null,
           description: bodyObj.indication ? String(bodyObj.indication) : null,
-          deduction_mode: bodyObj.discountMode === 'manual' ? 'manual' : 'auto',
           schedule,
           min_stock: minStockUnits,
           stock_base: initialStock,
           stock_reference_at: nowIso,
           units_per_box: Number(bodyObj.unitsPerBox) || 30,
           next_pickup_date: normalizeIsoDate(bodyObj.nextPickupDate ?? bodyObj.next_pickup_date),
-        })
-        .select('*')
-        .single();
+        };
+        if (modeVal !== undefined) {
+          insertPayload.deduction_mode = modeVal;
+        }
+        return supabase.from('medications').insert(insertPayload).select('*').single();
+      });
 
       if (error || !medRow) {
         return jsonResponse({ error: error?.message || 'No se pudo crear el medicamento.' }, 500);
@@ -1398,27 +1493,36 @@ async function handleDirectSupabaseRequest(
 
       const items = Array.isArray(bodyObj.medications) ? bodyObj.medications : [];
       const nowIso = new Date().toISOString();
-      const rowsToInsert = items.map((item: Record<string, unknown>) => ({
-        family_group_id: patientRow.family_group_id,
-        patient_id: patientId,
-        national_code: item.cnCode ? String(item.cnCode) : null,
-        name: String(item.name || '').trim(),
-        active_ingredients: item.activeIngredient ? String(item.activeIngredient) : null,
-        dosage: item.dosePerUnit ? String(item.dosePerUnit) : null,
-        description: item.indication ? String(item.indication) : null,
-        deduction_mode: item.discountMode === 'manual' ? 'manual' : 'auto',
-        schedule: Array.isArray(item.scheduleTimes) ? item.scheduleTimes : [],
-        min_stock: Number(item.minStock) || 10,
-        stock_base: 0,
-        stock_reference_at: nowIso,
-        units_per_box: Number(item.unitsPerBox) || 30,
-        next_pickup_date: normalizeIsoDate(item.next_pickup_date ?? item.nextPickupDate),
-      }));
 
-      const { data: inserted, error } = await supabase
-        .from('medications')
-        .insert(rowsToInsert)
-        .select('*');
+      const { data: inserted, error } = await runWithDeductionModeFallback((modePair) => {
+        const rowsToInsert = items.map((item: Record<string, unknown>) => {
+          const modeVal = isManualDeductionMode(item.discountMode)
+            ? modePair.manual
+            : modePair.auto;
+          const rowPayload: Record<string, unknown> = {
+            family_group_id: patientRow.family_group_id,
+            patient_id: patientId,
+            national_code: item.cnCode ? String(item.cnCode) : null,
+            name: String(item.name || '').trim(),
+            active_ingredients: item.activeIngredient ? String(item.activeIngredient) : null,
+            dosage: item.dosePerUnit ? String(item.dosePerUnit) : null,
+            description: item.indication ? String(item.indication) : null,
+            schedule: Array.isArray(item.scheduleTimes) ? item.scheduleTimes : [],
+            min_stock: Number(item.minStock) || 10,
+            stock_base: 0,
+            stock_reference_at: nowIso,
+            units_per_box: Number(item.unitsPerBox) || 30,
+            next_pickup_date: normalizeIsoDate(item.next_pickup_date ?? item.nextPickupDate),
+          };
+          if (modeVal !== undefined) {
+            rowPayload.deduction_mode = modeVal;
+          }
+          return rowPayload;
+        });
+
+        return supabase.from('medications').insert(rowsToInsert).select('*');
+      });
+
       if (error) {
         return jsonResponse({ error: error.message || 'No se pudo guardar el PTU.' }, 500);
       }
@@ -1491,35 +1595,47 @@ async function handleDirectSupabaseRequest(
             : Number(medRow.min_stock) || 10;
         const nowIso = new Date().toISOString();
 
-        const { data: updated, error } = await supabase
-          .from('medications')
-          .update({
-            national_code: bodyObj.cnCode !== undefined ? bodyObj.cnCode : medRow.national_code,
-            name: bodyObj.name !== undefined ? String(bodyObj.name).trim() : medRow.name,
-            active_ingredients:
-              bodyObj.activeIngredient !== undefined
-                ? bodyObj.activeIngredient
-                : medRow.active_ingredients,
-            dosage: bodyObj.dosePerUnit !== undefined ? bodyObj.dosePerUnit : medRow.dosage,
-            description:
-              bodyObj.indication !== undefined ? bodyObj.indication : medRow.description,
-            deduction_mode:
-              bodyObj.discountMode !== undefined ? bodyObj.discountMode : medRow.deduction_mode,
-            schedule: nextSchedule,
-            min_stock: nextMinStock,
-            units_per_box:
-              bodyObj.unitsPerBox !== undefined ? Number(bodyObj.unitsPerBox) : medRow.units_per_box,
-            next_pickup_date:
-              'nextPickupDate' in bodyObj || 'next_pickup_date' in bodyObj
-                ? normalizeIsoDate(bodyObj.nextPickupDate ?? bodyObj.next_pickup_date)
-                : medRow.next_pickup_date ?? null,
-            stock_base: nextStockBase,
-            stock_reference_at: nowIso,
-            updated_at: nowIso,
-          })
-          .eq('id', medId)
-          .select('*')
-          .single();
+        const desiredManual =
+          bodyObj.discountMode !== undefined
+            ? isManualDeductionMode(bodyObj.discountMode)
+            : isManualDeductionMode(medRow.deduction_mode);
+
+        const { data: updated, error } = await runWithDeductionModeFallback((modePair) => {
+          const nextMode = desiredManual ? modePair.manual : modePair.auto;
+          return supabase
+            .from('medications')
+            .update({
+              national_code: bodyObj.cnCode !== undefined ? bodyObj.cnCode : medRow.national_code,
+              name: bodyObj.name !== undefined ? String(bodyObj.name).trim() : medRow.name,
+              active_ingredients:
+                bodyObj.activeIngredient !== undefined
+                  ? bodyObj.activeIngredient
+                  : medRow.active_ingredients,
+              dosage: bodyObj.dosePerUnit !== undefined ? bodyObj.dosePerUnit : medRow.dosage,
+              description:
+                bodyObj.indication !== undefined ? bodyObj.indication : medRow.description,
+              deduction_mode:
+                bodyObj.discountMode !== undefined
+                  ? nextMode ?? medRow.deduction_mode
+                  : medRow.deduction_mode,
+              schedule: nextSchedule,
+              min_stock: nextMinStock,
+              units_per_box:
+                bodyObj.unitsPerBox !== undefined
+                  ? Number(bodyObj.unitsPerBox)
+                  : medRow.units_per_box,
+              next_pickup_date:
+                'nextPickupDate' in bodyObj || 'next_pickup_date' in bodyObj
+                  ? normalizeIsoDate(bodyObj.nextPickupDate ?? bodyObj.next_pickup_date)
+                  : medRow.next_pickup_date ?? null,
+              stock_base: nextStockBase,
+              stock_reference_at: nowIso,
+              updated_at: nowIso,
+            })
+            .eq('id', medId)
+            .select('*')
+            .single();
+        });
 
         if (error || !updated) {
           return jsonResponse(
